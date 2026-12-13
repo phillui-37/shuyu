@@ -1,6 +1,14 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
 import { ModalDialog } from "../components/ModalDialog";
-import { ipc, isTauri, type PageTurnDirection, type ReadingDirection, type WorkStatus } from "../ipc";
+import {
+  ipc,
+  isTauri,
+  type BatteryStatus,
+  type PageTurnDirection,
+  type ReaderHudMetric,
+  type ReadingDirection,
+  type WorkStatus,
+} from "../ipc";
 import { DIRECTION_LABELS, WORK_STATUS_LABELS } from "../presets";
 import {
   LocalReaderEngine,
@@ -8,6 +16,17 @@ import {
   type SpreadPref,
 } from "../reader/localReaderEngine";
 import { resolveNextPageIndicator } from "../reader/readerGestures";
+import {
+  ALL_HUD_METRICS,
+  createContinuousReadingTimer,
+  createReadingSpeedTracker,
+  formatHudMetricValue,
+  HUD_METRIC_LABELS,
+  MAX_HUD_METRICS,
+  normalizeReaderSettings,
+  REST_REMINDER_OPTIONS,
+  toggleHudMetricSelection,
+} from "../reader/readingHud";
 import { AppStoreContext } from "../state/appStore";
 
 const WORK_STATUSES: WorkStatus[] = ["unread", "reading", "read"];
@@ -37,6 +56,8 @@ const INITIAL_SNAPSHOT: LocalReaderSnapshot = {
   currentPosition: null,
   canTurnPrev: false,
   canTurnNext: false,
+  chapterRemainingPages: 0,
+  bookRemainingPages: 0,
 };
 
 export function LocalReaderScreen() {
@@ -46,6 +67,14 @@ export function LocalReaderScreen() {
   const [toolsOpen, setToolsOpen] = createSignal(false);
   const [relinkPath, setRelinkPath] = createSignal("");
   const [pdfJumpInput, setPdfJumpInput] = createSignal("1");
+  const [hudTick, setHudTick] = createSignal(0);
+  const [batteryStatus, setBatteryStatus] = createSignal<BatteryStatus | null>(null);
+
+  const hudSettings = createMemo(() => normalizeReaderSettings(state.boot.settings));
+  const speedTracker = createReadingSpeedTracker();
+  const continuousTimer = createContinuousReadingTimer();
+  let notifiedBookEnd = false;
+  let refreshBatteryNow: (() => void) | null = null;
 
   let stageEl: HTMLDivElement | undefined;
   let viewportEl: HTMLDivElement | undefined;
@@ -86,9 +115,151 @@ export function LocalReaderScreen() {
     },
   );
 
+  // Reset book-scoped speed & end-of-book milestone if active source changes while mounted
+  createEffect(
+    () => snap().openResult?.source.sourceId ?? null,
+    (sourceId) => {
+      if (!sourceId) return;
+      speedTracker.resetBook();
+      notifiedBookEnd = false;
+      if (snap().phase === "ready" && !document.hidden) {
+        speedTracker.start();
+      }
+      setHudTick((n) => n + 1);
+    },
+  );
+
+  // Start continuous timer & speed anchor once the book becomes ready
+  createEffect(
+    () => snap().phase === "ready",
+    (ready) => {
+      if (ready && !document.hidden) {
+        continuousTimer.start();
+        speedTracker.start();
+        setHudTick((n) => n + 1);
+      }
+    },
+  );
+
+  // Tick clock, continuous reading time, and rest-break reminder every 15s while reading
+  onSettled(() => {
+    const interval = window.setInterval(() => {
+      if (document.hidden || snap().phase !== "ready") return;
+      continuousTimer.start();
+      setHudTick((n) => n + 1);
+      const settings = hudSettings();
+      if (settings.remindersEnabled && settings.restReminderMinutes > 0) {
+        const hitMinutes = continuousTimer.pollRestBreakMinutes(settings.restReminderMinutes);
+        if (hitMinutes !== null) {
+          actions.pushReaderReminder({
+            group: "rest",
+            text: `已連續閱讀 ${hitMinutes} 分鐘，休息一下`,
+            tone: "info",
+          });
+        }
+      }
+    }, 15_000);
+    return () => {
+      window.clearInterval(interval);
+    };
+  });
+
+  // Poll OS battery status ONLY when HUD is enabled, battery metric is selected, and reader is ready
+  createEffect(
+    () => hudSettings().hudEnabled && hudSettings().hudMetrics.includes("battery") && snap().phase === "ready",
+    (shouldPoll) => {
+      if (!shouldPoll) {
+        refreshBatteryNow = null;
+        setBatteryStatus(null);
+        return;
+      }
+      let cancelled = false;
+      const poll = () => {
+        if (cancelled || document.hidden) return;
+        void ipc.getBatteryStatus()
+          .then((status) => {
+            if (!cancelled) setBatteryStatus(status);
+          })
+          .catch(() => {
+            if (!cancelled) setBatteryStatus({ levelPercent: null, charging: null });
+          });
+      };
+      refreshBatteryNow = poll;
+      poll();
+      const timer = window.setInterval(poll, 60_000);
+      return () => {
+        cancelled = true;
+        if (refreshBatteryNow === poll) refreshBatteryNow = null;
+        window.clearInterval(timer);
+      };
+    },
+  );
+
+  const hudItems = createMemo(() => {
+    void hudTick();
+    const settings = hudSettings();
+    const currentSnap = snap();
+    if (!settings.hudEnabled || settings.hudMetrics.length === 0 || currentSnap.phase !== "ready") {
+      return [];
+    }
+    const now = new Date();
+    const pagesPerMinute = speedTracker.getPagesPerMinute(now.getTime());
+    const continuousMinutes = continuousTimer.getElapsedMinutes(now.getTime());
+    const isPdf = currentSnap.openResult?.format === "pdf";
+    const battery = batteryStatus();
+    return settings.hudMetrics.map((metric) =>
+      formatHudMetricValue(metric, {
+        now,
+        pagesPerMinute,
+        continuousMinutes,
+        chapterRemainingPages: currentSnap.chapterRemainingPages,
+        bookRemainingPages: currentSnap.bookRemainingPages,
+        isPdf,
+        battery,
+      }),
+    );
+  });
+
+  const activeReminders = createMemo(() => {
+    if (!hudSettings().remindersEnabled) return [];
+    const current = state.activeReaderReminder;
+    return current ? [current] : [];
+  });
+
+  let settingsSaveChain: Promise<void> = Promise.resolve();
+  let settingsSaveGen = 0;
+
+  function saveHudPatch(patch: Parameters<LocalReaderEngine["updateReaderSettings"]>[0]): Promise<void> {
+    const gen = ++settingsSaveGen;
+    const optimistic = normalizeReaderSettings({ ...state.boot.settings, ...patch });
+    actions.updateSettings(optimistic);
+    engine?.syncSettings(optimistic);
+    settingsSaveChain = settingsSaveChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (gen !== settingsSaveGen) return;
+        const payload = normalizeReaderSettings({ ...state.boot.settings, ...patch });
+        const boot = await ipc.saveReaderSettings(payload);
+        if (gen === settingsSaveGen) {
+          engine?.syncSettings(boot.settings);
+          actions.updateSettings(boot.settings);
+        }
+      });
+    return settingsSaveChain;
+  }
+
+  function handleToggleHudMetric(metric: ReaderHudMetric) {
+    const nextMetrics = toggleHudMetricSelection(hudSettings().hudMetrics, metric);
+    void saveHudPatch({ hudMetrics: nextMetrics });
+  }
+
   onSettled(() => {
     const source = state.activeLocalSource;
     if (!source) return;
+
+    speedTracker.resetBook();
+    continuousTimer.reset();
+    notifiedBookEnd = false;
 
     const instance = new LocalReaderEngine(state.boot.settings, {
       onSnapshot: (next) => setSnap(next),
@@ -97,6 +268,18 @@ export function LocalReaderScreen() {
         actions.updateWorks(state.boot.works.map((w) => (w.workId === work.workId ? work : w)));
       },
       onSettingsUpdated: (settings) => actions.updateSettings(settings),
+      onForwardPageTurn: ({ pagesDelta, reachedBookEnd }) => {
+        speedTracker.recordForwardTurn(pagesDelta);
+        setHudTick((n) => n + 1);
+        if (reachedBookEnd && !notifiedBookEnd) {
+          notifiedBookEnd = true;
+          actions.pushReaderReminder({
+            group: "milestone",
+            text: "已到達末頁",
+            tone: "info",
+          });
+        }
+      },
       isToolsDialogOpen: () => toolsOpen(),
     });
     engine = instance;
@@ -110,6 +293,19 @@ export function LocalReaderScreen() {
       resize: () => instance.resize(),
       getInteractionEpoch: () => instance.getInteractionEpoch(),
       applySyncedSource: (updated) => instance.applySyncedSource(updated),
+      onAppPaused: () => {
+        continuousTimer.reset();
+        speedTracker.resetTurnAnchor();
+        setHudTick((n) => n + 1);
+      },
+      onAppResumed: () => {
+        if (snap().phase === "ready" && !document.hidden) {
+          continuousTimer.start();
+          speedTracker.start();
+          refreshBatteryNow?.();
+          setHudTick((n) => n + 1);
+        }
+      },
     });
 
     if (stageEl && viewportEl && contentEl && spineLineEl) {
@@ -118,6 +314,8 @@ export function LocalReaderScreen() {
     void instance.open(source, state.localOpenResult, state.localContentChanged);
 
     return () => {
+      continuousTimer.reset();
+      speedTracker.resetBook();
       unregister();
       instance.destroy();
       if (engine === instance) engine = null;
@@ -174,6 +372,34 @@ export function LocalReaderScreen() {
           <span class="local-chapter-label serif" id="local-chapter-label">
             {snap().chapterLabel}
           </span>
+          <div class="local-hud-center" id="local-hud-center">
+            <Show
+              when={activeReminders().length > 0}
+              fallback={
+                <Show when={hudItems().length > 0}>
+                  <span class="local-hud-metrics mono" id="local-hud-metrics">
+                    {hudItems().join(" · ")}
+                  </span>
+                </Show>
+              }
+            >
+              <For each={activeReminders()}>
+                {(reminder) => (
+                  <div
+                    class="local-hud-ticker"
+                    id="local-hud-ticker"
+                    role="status"
+                    aria-live="polite"
+                    data-tone={reminder.tone}
+                    data-sticky={reminder.sticky ? "true" : "false"}
+                    style={{ "--ticker-duration": `${reminder.durationMs}ms` }}
+                  >
+                    <span class="local-hud-ticker-track">{reminder.text}</span>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </div>
           <button
             type="button"
             class="btn quiet local-tools-btn"
@@ -584,6 +810,67 @@ export function LocalReaderScreen() {
                       字級與字型為全域設定，會套用至所有書籍並於重啟後保留。
                     </small>
                   </Show>
+                </section>
+
+                <section class="overlay-section">
+                  <h3>頂欄資訊與閱讀提醒</h3>
+                  <label class="hud-toggle-row">
+                    <input
+                      type="checkbox"
+                      id="chk-hud-enabled"
+                      checked={hudSettings().hudEnabled}
+                      onChange={(e) => void saveHudPatch({ hudEnabled: e.currentTarget.checked })}
+                    />
+                    <span>顯示頂欄中間資訊（最多 {MAX_HUD_METRICS} 項）</span>
+                  </label>
+                  <div class="hud-metrics-picker" id="hud-metrics-picker">
+                    <For each={ALL_HUD_METRICS}>
+                      {(metric) => {
+                        const selected = () => hudSettings().hudMetrics.includes(metric);
+                        const disabled = () =>
+                          !hudSettings().hudEnabled ||
+                          (!selected() && hudSettings().hudMetrics.length >= MAX_HUD_METRICS);
+                        return (
+                          <button
+                            type="button"
+                            class={["btn", "hud-chip", { primary: selected() }]}
+                            data-hud-metric={metric}
+                            aria-pressed={selected() ? "true" : "false"}
+                            disabled={disabled()}
+                            onClick={() => handleToggleHudMetric(metric)}
+                          >
+                            {HUD_METRIC_LABELS[metric]}
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                  <small class="meta">
+                    已選 {hudSettings().hudMetrics.length} / {MAX_HUD_METRICS} 項 · 連續閱讀時間於暫停或關閉程式時歸零。
+                  </small>
+                  <label class="hud-toggle-row">
+                    <input
+                      type="checkbox"
+                      id="chk-reminders-enabled"
+                      checked={hudSettings().remindersEnabled}
+                      onChange={(e) => void saveHudPatch({ remindersEnabled: e.currentTarget.checked })}
+                    />
+                    <span>顯示閱讀滾動提醒（同步、久讀、末頁）</span>
+                  </label>
+                  <div class="seg" id="seg-rest-reminder">
+                    <For each={REST_REMINDER_OPTIONS}>
+                      {(mins) => (
+                        <button
+                          type="button"
+                          class={["btn", { primary: hudSettings().restReminderMinutes === mins }]}
+                          disabled={!hudSettings().remindersEnabled}
+                          onClick={() => void saveHudPatch({ restReminderMinutes: mins })}
+                        >
+                          {mins === 0 ? "久讀提醒：關閉" : `${mins} 分鐘`}
+                        </button>
+                      )}
+                    </For>
+                  </div>
                 </section>
 
                 <section class="overlay-section">

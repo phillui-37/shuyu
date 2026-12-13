@@ -1,4 +1,5 @@
 mod backend_adapter;
+mod battery;
 mod external_webview;
 
 use backend_adapter::BackendAdapter;
@@ -251,6 +252,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         backend_adapter::finish_app_close,
         backend_adapter::set_reading_mode,
         backend_adapter::take_pending_open_file,
+        backend_adapter::get_battery_status,
         backend_adapter::check_for_update,
         backend_adapter::open_external_url,
         backend_adapter::probe_external_page,
@@ -304,6 +306,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         backend_adapter::finish_app_close,
         backend_adapter::set_reading_mode,
         backend_adapter::take_pending_open_file,
+        backend_adapter::get_battery_status,
         backend_adapter::check_for_update,
         backend_adapter::open_external_url,
         backend_adapter::probe_external_page,

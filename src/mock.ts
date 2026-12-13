@@ -8,6 +8,7 @@ import kindleProfile from "../site-profiles/kindle-jp.json" with { type: "json" 
 import { createMockStage3, deduplicateMockPlaceholder, enrichMockPlaceholder, mockRecoveryPreview } from "./mock-stage3.ts";
 import { validateProfileDraft } from "./stage4-helpers.ts";
 import type {
+  BatteryStatus,
   DavBinding,
   BootstrapState,
   CandidateMatch,
@@ -63,7 +64,15 @@ const state: BootstrapState = {
   ],
   stage1Checks: [],
   spreadAcceptances: [],
-  settings: { fontSize: 19, fontFamily: "serif" },
+  settings: {
+    fontSize: 19,
+    fontFamily: "serif",
+    pageTurnDirection: "auto",
+    hudEnabled: true,
+    hudMetrics: ["clock", "continuousTime"],
+    remindersEnabled: true,
+    restReminderMinutes: 45,
+  },
   works: [
     {
       workId: "w-sample-local-epub",
@@ -550,9 +559,43 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "resolve_sync_conflict": return stage3.resolve(args.targetId, args.conflictId, args.revision, args.choice);
     case "get_bootstrap_state":
       return clone(state);
-    case "save_reader_settings":
-      state.settings = args.settings;
+    case "save_reader_settings": {
+      const raw = args.settings;
+      const deduped: NonNullable<typeof raw.hudMetrics> = [];
+      for (const m of raw.hudMetrics ?? ["clock", "continuousTime"]) {
+        if (!deduped.includes(m)) {
+          deduped.push(m);
+          if (deduped.length === 2) break;
+        }
+      }
+      state.settings = {
+        ...raw,
+        fontSize: Math.max(14, Math.min(28, raw.fontSize)),
+        hudEnabled: raw.hudEnabled ?? true,
+        hudMetrics: deduped,
+        remindersEnabled: raw.remindersEnabled ?? true,
+        restReminderMinutes: Math.max(0, Math.min(180, raw.restReminderMinutes ?? 45)),
+      };
       return clone(state);
+    }
+    case "get_battery_status": {
+      const nav = globalThis.navigator as (Navigator & {
+        getBattery?: () => Promise<{ level: number; charging: boolean }>;
+      }) | undefined;
+      if (typeof nav?.getBattery === "function") {
+        try {
+          const b = await nav.getBattery();
+          const result: BatteryStatus = {
+            levelPercent: Number.isFinite(b.level) ? Math.max(0, Math.min(100, Math.round(b.level * 100))) : null,
+            charging: typeof b.charging === "boolean" ? b.charging : null,
+          };
+          return result;
+        } catch {
+          // Fall through to unavailable
+        }
+      }
+      return { levelPercent: null, charging: null } satisfies BatteryStatus;
+    }
     case "save_work_cover": {
       const work = state.works.find((item) => item.workId === args.workId);
       if (work) work.coverDataUrl = args.coverDataUrl;

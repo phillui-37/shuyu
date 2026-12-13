@@ -673,3 +673,34 @@ test("mock check_for_update returns noRelease and open_external_url enforces htt
   assert.ok(result.releaseUrl.startsWith("https://github.com/phillui-37/shuyu/releases"));
   await assert.rejects(ipc.openExternalUrl("http://github.com/phillui-37/shuyu/releases"), /HTTPS/);
 });
+
+test("mock getBatteryStatus and saveReaderSettings clamp HUD metrics to max 2", async () => {
+  const battery = await ipc.getBatteryStatus();
+  assert.ok(battery.levelPercent === null || (battery.levelPercent >= 0 && battery.levelPercent <= 100));
+
+  const saved = await ipc.saveReaderSettings({
+    fontSize: 19,
+    fontFamily: "serif",
+    hudEnabled: true,
+    hudMetrics: ["clock", "battery", "clock", "readSpeed"],
+    remindersEnabled: true,
+    restReminderMinutes: 300,
+  });
+  assert.deepEqual(saved.settings.hudMetrics, ["clock", "battery"]);
+  assert.equal(saved.settings.restReminderMinutes, 180);
+});
+
+test("android/mobile invariant lint catches missing HUD overflow containment or Android battery command", () => {
+  const base = loadRepoFiles(repoRoot);
+  const brokenHud = checkAndroidReaderInvariants({
+    ...base,
+    stylesCss: base.stylesCss.replace(".local-hud-center {", ".local-hud-center-removed {"),
+  });
+  assert.ok(brokenHud.some((e: string) => /\.local-hud-center/.test(e)));
+
+  const missingBattery = checkAndroidReaderInvariants({
+    ...base,
+    pluginKt: base.pluginKt.replace("fun getBatteryStatus", "fun removedBattery"),
+  });
+  assert.ok(missingBattery.some((e: string) => /getBatteryStatus/.test(e)));
+});

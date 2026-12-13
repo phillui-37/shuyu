@@ -124,6 +124,8 @@ export interface LocalReaderSnapshot {
   currentPosition: SourcePosition | null;
   canTurnPrev: boolean;
   canTurnNext: boolean;
+  chapterRemainingPages: number;
+  bookRemainingPages: number;
 }
 
 export interface LocalReaderEngineCallbacks {
@@ -131,6 +133,7 @@ export interface LocalReaderEngineCallbacks {
   onWorksUpdated: (works: WorkSummary[]) => void;
   onWorkUpdated?: (work: WorkSummary) => void;
   onSettingsUpdated: (settings: ReaderSettings) => void;
+  onForwardPageTurn?: (event: { pagesDelta: number; reachedBookEnd: boolean }) => void;
   isToolsDialogOpen: () => boolean;
 }
 
@@ -734,6 +737,18 @@ export class LocalReaderEngine {
     this.fontSize = this.settings.fontSize;
   }
 
+  public syncSettings(next: ReaderSettings): void {
+    this.settings = { ...this.settings, ...next };
+    this.fontSize = this.settings.fontSize;
+  }
+
+  public async updateReaderSettings(patch: Partial<ReaderSettings>): Promise<void> {
+    if (this.destroyed) return;
+    this.settings = { ...this.settings, ...patch };
+    await this.persistSettings();
+    this.emitSnapshot();
+  }
+
   private effectiveDirection(): "vertical-rl" | "horizontal-tb" {
     if (this.directionPref === "vertical-rl" || this.directionPref === "horizontal-tb") {
       return this.directionPref;
@@ -1329,6 +1344,7 @@ export class LocalReaderEngine {
   private async applyPageTurn(deltaSpreads: 1 | -1): Promise<void> {
     if (!this.openResult || this.destroyed) return;
     if (this.openResult.format === "pdf") {
+      const prevPage = this.pdfPage;
       const step = this.isPairedNow ? 2 : 1;
       const next = Math.max(1, Math.min(this.pdfNumPages, this.pdfPage + deltaSpreads * step));
       if (next !== this.pdfPage) {
@@ -1338,6 +1354,12 @@ export class LocalReaderEngine {
         this.updateSave();
         await this.renderPdfSpread();
         this.scheduleSave();
+        if (deltaSpreads === 1 && this.pdfPage > prevPage) {
+          this.callbacks.onForwardPageTurn?.({
+            pagesDelta: Math.max(1, this.pdfPage - prevPage),
+            reachedBookEnd: !this.computeCanTurnNext(),
+          });
+        }
       }
       return;
     }
@@ -1348,19 +1370,29 @@ export class LocalReaderEngine {
     this.activeFragment = null;
 
     if (nextZero >= this.totalPages) {
+      const pagesDelta = Math.max(1, this.totalPages - curZero);
+      let advanced = false;
       if (this.openResult.format === "epub") {
         const totalSpine = this.openResult.epub?.spine.length ?? 1;
         const lastIdx =
           this.pairedSpineIndices[this.pairedSpineIndices.length - 1] ?? this.spineIndex;
         if (lastIdx + 1 < totalSpine) {
           await this.loadReflowableChapter(null, false, undefined, lastIdx + 1);
+          advanced = true;
         }
       } else if (this.openResult.format === "txt") {
         const totalSecs = this.openResult.txt?.sections.length ?? 1;
         if (this.sectionIndex + 1 < totalSecs) {
           this.sectionIndex += 1;
           await this.loadReflowableChapter(null, false);
+          advanced = true;
         }
+      }
+      if (advanced && deltaSpreads === 1 && !this.destroyed) {
+        this.callbacks.onForwardPageTurn?.({
+          pagesDelta,
+          reachedBookEnd: !this.computeCanTurnNext(),
+        });
       }
       return;
     }
@@ -1385,6 +1417,12 @@ export class LocalReaderEngine {
 
     this.scrollToPageIndex(nextZero);
     this.captureAndScheduleSave(false);
+    if (deltaSpreads === 1 && nextZero > curZero) {
+      this.callbacks.onForwardPageTurn?.({
+        pagesDelta: Math.max(1, nextZero - curZero),
+        reachedBookEnd: !this.computeCanTurnNext(),
+      });
+    }
   }
 
   private async handleReflowResize(): Promise<void> {
@@ -1916,6 +1954,22 @@ export class LocalReaderEngine {
     return { items: [], countLabel: "0 節", activeIndex: 0, activeKey: "0" };
   }
 
+  private computeCanTurnNext(): boolean {
+    if (!this.openResult || this.phase !== "ready") return false;
+    const step = this.isPairedNow ? 2 : 1;
+    if (this.openResult.format === "pdf") {
+      return this.pdfPage + step <= this.pdfNumPages;
+    }
+    if (this.currentPage - 1 + step < this.totalPages) return true;
+    if (this.openResult.format === "epub") {
+      const totalSpine = this.openResult.epub?.spine.length ?? 1;
+      const lastIdx = this.pairedSpineIndices[this.pairedSpineIndices.length - 1] ?? this.spineIndex;
+      return lastIdx + 1 < totalSpine;
+    }
+    const totalSecs = this.openResult.txt?.sections.length ?? 1;
+    return this.sectionIndex + 1 < totalSecs;
+  }
+
   private emitSnapshot(): void {
     const toc = this.buildTocMeta();
     const localPageDesc =
@@ -1937,21 +1991,29 @@ export class LocalReaderEngine {
       return this.sectionIndex > 0;
     })();
 
-    const canTurnNext = (() => {
-      if (!this.openResult || this.phase !== "ready") return false;
-      const step = this.isPairedNow ? 2 : 1;
+    const canTurnNext = this.computeCanTurnNext();
+
+    let chapterRemainingPages = 0;
+    let bookRemainingPages = 0;
+    if (this.openResult && this.phase === "ready") {
       if (this.openResult.format === "pdf") {
-        return this.pdfPage + step <= this.pdfNumPages;
+        const endPdf = Math.min(this.pdfNumPages, this.pdfPage + (this.isPairedNow ? 1 : 0));
+        chapterRemainingPages = Math.max(0, this.pdfNumPages - endPdf);
+        bookRemainingPages = chapterRemainingPages;
+      } else {
+        const spanPages =
+          this.isPairedNow && !this.currentChapter?.isImageOnly && this.currentPage < this.totalPages
+            ? 2
+            : 1;
+        const endInChapter = Math.min(this.totalPages, this.currentPage + spanPages - 1);
+        chapterRemainingPages = Math.max(0, this.totalPages - endInChapter);
+        const itemIndex = this.openResult.format === "txt" ? this.sectionIndex : this.spineIndex;
+        const range = this.pagination?.getBookPageRange(itemIndex, this.currentPage, spanPages);
+        bookRemainingPages = range
+          ? Math.max(0, range.bookTotalPages - range.bookEndPage)
+          : chapterRemainingPages;
       }
-      if (this.currentPage - 1 + step < this.totalPages) return true;
-      if (this.openResult.format === "epub") {
-        const totalSpine = this.openResult.epub?.spine.length ?? 1;
-        const lastIdx = this.pairedSpineIndices[this.pairedSpineIndices.length - 1] ?? this.spineIndex;
-        return lastIdx + 1 < totalSpine;
-      }
-      const totalSecs = this.openResult.txt?.sections.length ?? 1;
-      return this.sectionIndex + 1 < totalSecs;
-    })();
+    }
 
     this.callbacks.onSnapshot({
       phase: this.phase,
@@ -1978,6 +2040,8 @@ export class LocalReaderEngine {
       currentPosition: this.buildCurrentSourcePosition(),
       canTurnPrev,
       canTurnNext,
+      chapterRemainingPages,
+      bookRemainingPages,
     });
   }
 }

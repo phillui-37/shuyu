@@ -261,6 +261,23 @@ export function checkAndroidReaderInvariants(files) {
     }
   }
 
+  // 8. Top-center HUD & rolling reminder ticker overflow/accessibility invariants
+  const hudCenterBody = combinedBodies(cssRules, (s) => s === ".local-hud-center");
+  if (!/min-width\s*:\s*0/.test(hudCenterBody) || !/overflow\s*:\s*hidden/.test(hudCenterBody)) {
+    errors.push("src/styles.css: .local-hud-center must set min-width: 0 and overflow: hidden to prevent horizontal overflow on narrow mobile screens.");
+  }
+  if (!/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)[^{]*\{[\s\S]*\.local-hud-ticker/.test(files.stylesCss)) {
+    errors.push("src/styles.css: must provide a prefers-reduced-motion: reduce fallback for .local-hud-ticker.");
+  }
+  if (files.localReaderScreenTsx) {
+    if (!files.localReaderScreenTsx.includes('id="local-hud-center"') || !files.localReaderScreenTsx.includes('id="hud-metrics-picker"')) {
+      errors.push("src/screens/LocalReaderScreen.tsx: must expose #local-hud-center and #hud-metrics-picker controls.");
+    }
+  }
+  if (!files.pluginKt.includes("fun getBatteryStatus")) {
+    errors.push("ExternalWebViewPlugin.kt: must expose native getBatteryStatus command for Android battery HUD metric.");
+  }
+
   return errors;
 }
 

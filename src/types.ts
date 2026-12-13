@@ -3,10 +3,26 @@
 export type WorkStatus = "unread" | "reading" | "read";
 export type ReaderFontFamily = "serif" | "sans";
 export type PageTurnDirection = "auto" | "rtl" | "ltr";
+export type ReaderHudMetric =
+  | "clock"
+  | "readSpeed"
+  | "continuousTime"
+  | "chapterRemainingPages"
+  | "chapterEta"
+  | "bookEta"
+  | "battery";
 export interface ReaderSettings {
   fontSize: number;
   fontFamily: ReaderFontFamily;
   pageTurnDirection?: PageTurnDirection;
+  hudEnabled?: boolean;
+  hudMetrics?: ReaderHudMetric[];
+  remindersEnabled?: boolean;
+  restReminderMinutes?: number;
+}
+export interface BatteryStatus {
+  levelPercent: number | null;
+  charging: boolean | null;
 }
 export type ReadingDirection = "auto" | "vertical-rl" | "horizontal-tb";
 export type SpreadMode = "paired" | "single" | "unknown";
