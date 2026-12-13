@@ -7,8 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const TAIL_LIMIT = 65_536;
 const GRADLE_MIN_JAVA_MAJOR = 21;
-const GRADLE_MAX_JAVA_MAJOR = 25;
-const PREFERRED_JAVA_MAJORS = [21, 25, 24, 23, 22];
+const GRADLE_MAX_JAVA_MAJOR = 26;
+const PREFERRED_JAVA_MAJORS = [21, 25, 24, 23, 22, 26];
 
 export function parseAndroidBuildArgs(args) {
   const options = new Map();
@@ -122,7 +122,7 @@ function listSubdirs(parent, suffix = "") {
   }
 }
 
-function discoverJavaHomeCandidates(platform = process.platform) {
+export function discoverJavaHomeCandidates(platform = process.platform, env = process.env) {
   if (platform === "darwin") {
     return [
       "/opt/homebrew/opt/openjdk@21",
@@ -136,12 +136,18 @@ function discoverJavaHomeCandidates(platform = process.platform) {
     return listSubdirs("/usr/lib/jvm");
   }
   if (platform === "win32") {
-    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+    const programFiles = env.ProgramFiles || "C:\\Program Files";
+    const scoopRoot = env.SCOOP?.trim()
+      || (env.USERPROFILE?.trim() ? path.join(env.USERPROFILE, "scoop") : path.join(os.homedir(), "scoop"));
+    const scoopGlobalRoot = env.SCOOP_GLOBAL?.trim()
+      || (env.ProgramData?.trim() ? path.join(env.ProgramData, "scoop") : undefined);
     return [
       path.join(programFiles, "Android", "Android Studio", "jbr"),
       ...listSubdirs(path.join(programFiles, "Eclipse Adoptium")),
       ...listSubdirs(path.join(programFiles, "Microsoft")),
       ...listSubdirs(path.join(programFiles, "Java")),
+      ...listSubdirs(path.join(scoopRoot, "apps"), "current"),
+      ...(scoopGlobalRoot ? listSubdirs(path.join(scoopGlobalRoot, "apps"), "current") : []),
     ];
   }
   return [];
@@ -174,7 +180,8 @@ function probePathJavaHome(env, platform, { requireCompiler = true } = {}) {
   return home ? inspectJavaHome(home, platform, { requireCompiler }) : undefined;
 }
 
-export function resolveGradleJavaHome(env, candidates = discoverJavaHomeCandidates(process.platform), platform = process.platform) {
+export function resolveGradleJavaHome(env, candidates, platform = process.platform) {
+  const resolvedCandidates = candidates ?? discoverJavaHomeCandidates(platform, env);
   const currentJavaHome = env.JAVA_HOME?.trim() || undefined;
   const current = currentJavaHome ? inspectJavaHome(currentJavaHome, platform) : undefined;
   if (current && current.hasCompiler && isSupportedGradleJava(current.major)) {
@@ -188,7 +195,7 @@ export function resolveGradleJavaHome(env, candidates = discoverJavaHomeCandidat
   }
 
   const valid = [];
-  for (const candidate of candidates) {
+  for (const candidate of resolvedCandidates) {
     const info = inspectJavaHome(candidate, platform, { requireCompiler: true });
     if (info && isSupportedGradleJava(info.major)) {
       valid.push(info);
