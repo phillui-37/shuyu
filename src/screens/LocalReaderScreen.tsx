@@ -108,6 +108,8 @@ export function LocalReaderScreen() {
       },
       flush: () => instance.persistNow(),
       resize: () => instance.resize(),
+      getInteractionEpoch: () => instance.getInteractionEpoch(),
+      applySyncedSource: (updated) => instance.applySyncedSource(updated),
     });
 
     if (stageEl && viewportEl && contentEl && spineLineEl) {

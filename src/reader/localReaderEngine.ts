@@ -12,6 +12,7 @@ import {
   computeSpreadLayout,
   createLifecycleSaveCoordinator,
   createReflowCoordinator,
+  positionSignature,
   type ViewportSegment,
 } from "../stage5-lifecycle.ts";
 import { ipc } from "../ipc.ts";
@@ -207,6 +208,7 @@ export class LocalReaderEngine {
     }),
   );
   private saveTimer: number | undefined;
+  private interactionEpoch = 0;
   private destroyed = false;
 
   constructor(initialSettings: ReaderSettings, callbacks: LocalReaderEngineCallbacks) {
@@ -347,6 +349,7 @@ export class LocalReaderEngine {
 
   async jumpToTocIndex(idx: number): Promise<void> {
     if (!this.openResult) return;
+    this.interactionEpoch++;
     this.reflow.cancel();
     if (this.openResult.format === "txt") this.sectionIndex = idx;
     await this.loadReflowableChapter(null, false, undefined, idx);
@@ -365,6 +368,7 @@ export class LocalReaderEngine {
 
   async jumpToEpubLocation(spineIndex: number, fragment?: string | null): Promise<void> {
     if (!this.openResult || this.openResult.format !== "epub") return;
+    this.interactionEpoch++;
     this.reflow.cancel();
     const cleanFrag = fragment?.trim() || null;
     if (cleanFrag && this.spineIndex === spineIndex && !this.pendingChapterLoad && this.dom) {
@@ -383,6 +387,7 @@ export class LocalReaderEngine {
 
   async jumpToPdfPage(rawPage: number): Promise<void> {
     if (!this.openResult || this.openResult.format !== "pdf") return;
+    this.interactionEpoch++;
     this.reflow.cancel();
     const target = Math.max(1, Math.min(this.pdfNumPages, rawPage || 1));
     this.pdfPage = this.alignPdfPage(target);
@@ -442,9 +447,89 @@ export class LocalReaderEngine {
     }
   }
 
+  getInteractionEpoch(): number {
+    return this.interactionEpoch;
+  }
+
   async persistNow(): Promise<void> {
+    if (typeof window !== "undefined") window.clearTimeout(this.saveTimer);
     while (this.pendingChapterLoad) await this.pendingChapterLoad;
+    if (this.phase === "ready" && !this.destroyed && !this.reflow.settling) {
+      this.updateSave();
+    }
     await this.saves.flush();
+  }
+
+  async applySyncedSource(updated: SourceRecord): Promise<boolean> {
+    while (this.pendingChapterLoad) await this.pendingChapterLoad;
+    if (this.destroyed || !this.openResult || this.openResult.source.sourceId !== updated.sourceId) {
+      return false;
+    }
+    this.openResult = { ...this.openResult, source: updated };
+    const pos = updated.position;
+    if (this.phase !== "ready" || !pos) return false;
+    if (positionSignature(pos) === positionSignature(this.buildCurrentSourcePosition())) {
+      const currentPos = this.buildCurrentSourcePosition();
+      if (currentPos) {
+        this.saves.markSaved({
+          sourceId: updated.sourceId,
+          position: currentPos,
+          direction: this.directionPref,
+        });
+      }
+      return false;
+    }
+
+    if (typeof window !== "undefined") window.clearTimeout(this.saveTimer);
+    this.reflow.cancel();
+    this.activeFragment = null;
+
+    const { format } = this.openResult;
+    if (format === "epub") {
+      const cfiSpine = parseEpubCfiSpineIndex(pos.epubCfi);
+      const posChapterIdx = pos.chapterId ? Number.parseInt(pos.chapterId, 10) : NaN;
+      const totalSpine = this.openResult.epub?.spine.length ?? 1;
+      const rawIdx = cfiSpine ?? (Number.isFinite(posChapterIdx) ? posChapterIdx : 0);
+      const targetSpine = Math.max(0, Math.min(Math.max(0, totalSpine - 1), rawIdx));
+      this.spineIndex = targetSpine;
+      await this.loadReflowableChapter(pos, false, undefined, targetSpine, null, true);
+      return true;
+    }
+
+    if (format === "txt") {
+      const sections = this.openResult.txt?.sections ?? [];
+      let targetSec = 0;
+      if (pos.chapterId) {
+        const parsedSec = Number.parseInt(pos.chapterId, 10);
+        if (Number.isFinite(parsedSec) && parsedSec >= 0 && parsedSec < sections.length) {
+          targetSec = parsedSec;
+        }
+      }
+      if (typeof pos.charOffset === "number" && pos.precision === "txt-offset") {
+        const byOffset = sections.findIndex(
+          (s) => pos.charOffset! >= s.charStart && pos.charOffset! <= s.charEnd,
+        );
+        if (byOffset >= 0) targetSec = byOffset;
+      }
+      this.sectionIndex = Math.max(0, targetSec);
+      await this.loadReflowableChapter(pos, false, undefined, this.sectionIndex, null, true);
+      return true;
+    }
+
+    const requestedPage = pos.pageNumber ?? 1;
+    this.pdfPage = this.alignPdfPage(Math.max(1, Math.min(this.pdfNumPages, requestedPage)));
+    this.pdfRatio = pos.pageRatio ?? 0;
+    this.pdfSnippet = pos.firstLineSnippet ?? "";
+    await this.renderPdfSpread();
+    const syncedPos = this.buildCurrentSourcePosition();
+    if (syncedPos) {
+      this.saves.markSaved({
+        sourceId: updated.sourceId,
+        position: syncedPos,
+        direction: this.directionPref,
+      });
+    }
+    return true;
   }
 
   resize(): void {
@@ -746,6 +831,7 @@ export class LocalReaderEngine {
     current: () => boolean = () => true,
     targetSpineIndex = this.spineIndex,
     targetFragment: string | null = null,
+    skipSave = false,
   ): Promise<void> {
     const generation = ++this.chapterLoadGeneration;
     const load = this.applyReflowableChapter(
@@ -754,6 +840,7 @@ export class LocalReaderEngine {
       targetSpineIndex,
       () => generation === this.chapterLoadGeneration && current(),
       targetFragment,
+      skipSave,
     ).finally(() => {
       if (this.pendingChapterLoad !== load) return;
       this.pendingChapterLoad = undefined;
@@ -772,6 +859,7 @@ export class LocalReaderEngine {
     targetSpineIndex: number,
     current: () => boolean,
     targetFragment: string | null = null,
+    skipSave = false,
   ): Promise<void> {
     if (!this.openResult || !this.dom) return;
     const { contentEl } = this.dom;
@@ -895,7 +983,31 @@ export class LocalReaderEngine {
       this.scrollToPageIndex(0);
     }
 
-    this.captureAndScheduleSave(true);
+    if (skipSave) {
+      if (this.dom && this.openResult.format !== "pdf") {
+        const captured = captureFirstVisibleAnchor(
+          this.dom.viewportEl,
+          this.dom.contentEl,
+          this.effectiveDirection(),
+          this.spineIndex,
+          this.isPairedNow && !this.hingeViewport,
+        );
+        if (captured) {
+          this.activeAnchor = captured;
+          this.reflow.capture(captured);
+        }
+      }
+      const syncedPos = this.buildCurrentSourcePosition();
+      if (syncedPos) {
+        this.saves.markSaved({
+          sourceId: this.openResult.source.sourceId,
+          position: syncedPos,
+          direction: this.directionPref,
+        });
+      }
+    } else {
+      this.captureAndScheduleSave(true);
+    }
     this.emitSnapshot();
     this.scheduleAdjacentPrefetch();
   }
@@ -1210,6 +1322,7 @@ export class LocalReaderEngine {
 
   private async turnPage(deltaSpreads: 1 | -1): Promise<void> {
     if (!this.openResult || this.destroyed) return;
+    this.interactionEpoch++;
     await this.reflow.turn(deltaSpreads);
   }
 

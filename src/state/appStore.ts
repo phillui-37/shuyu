@@ -14,6 +14,7 @@ import {
   type LocalBookOpenResult,
   type ManualChecksSyncOutcome,
   type SyncNowInput,
+  type SyncNowResponse,
   type SyncStateSummary,
   type BootstrapState,
   type CheckStatus,
@@ -32,7 +33,15 @@ import {
   type WorkSummary,
 } from "../ipc";
 import type { RecoveryPreview, UpsertSourceInput } from "../types";
-import { createExternalCheckpoint, createLifecycleSaveCoordinator, dispatchBackNavigation } from "../stage5-lifecycle";
+import {
+  createAutoSyncCoordinator,
+  createExternalCheckpoint,
+  createLifecycleSaveCoordinator,
+  dispatchBackNavigation,
+  positionSignature,
+  withTimeout,
+  type SyncTrigger,
+} from "../stage5-lifecycle";
 import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
 import { applyBookCacheProgress, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
@@ -42,6 +51,8 @@ type LocalLifecycle = {
   dismissTools: () => boolean;
   flush: () => Promise<void>;
   resize: () => void;
+  getInteractionEpoch: () => number;
+  applySyncedSource: (source: SourceRecord) => Promise<boolean>;
 };
 
 export type Screen =
@@ -109,6 +120,10 @@ export interface AppStoreActions {
   setNotice: (msg: string) => void;
   requestBack: (requestId?: number) => Promise<void>;
   checkpoint: (observe?: boolean) => Promise<void>;
+  autoSync: (reason: Exclude<SyncTrigger, "manual">) => Promise<void>;
+  handleAppPause: () => Promise<void>;
+  handleAppResume: () => Promise<void>;
+  handleAppClose: (requestId: number) => Promise<void>;
   resizeReader: () => void;
   registerLocalReader: (reader: LocalLifecycle) => () => void;
   switchScreen: (target: Screen) => Promise<void>;
@@ -262,12 +277,114 @@ export function createAppStore(): AppStoreValue {
   let localOpenRequest = 0;
   let downloadActive = false;
 
+  const OPEN_BOOK_SYNC_WAIT_MS = 2500;
+  const CLOSE_CHECKPOINT_WAIT_MS = 2000;
+  const CLOSE_SYNC_WAIT_MS = 3500;
+
+  function canAutoSync(): boolean {
+    if (state.syncState?.offline) return false;
+    if (state.syncBackend === "directory") return true;
+    const account = state.syncAccounts.find((item) => item.accountId === state.syncAccountId);
+    return Boolean(account && account.baseUrl.trim());
+  }
+
   function applySyncState(targetId: string, summary: SyncStateSummary, works?: WorkSummary[]) {
     setState((draft) => {
       if (targetId === actions.syncTargetId()) draft.syncState = summary;
       if (works) draft.boot.works = works;
     });
   }
+
+  const syncCoordinator = createAutoSyncCoordinator<SyncNowResponse>({
+    cooldownMs: 2000,
+    run: async (trigger) => {
+      const manual = trigger === "manual";
+      if (!manual && !canAutoSync()) return undefined;
+
+      const targetId = actions.syncTargetId();
+      if (!manual) {
+        let summary: SyncStateSummary;
+        try {
+          summary = await ipc.getSyncState(targetId);
+          syncRequest += 1;
+          applySyncState(targetId, summary);
+        } catch {
+          return undefined;
+        }
+        if (summary.offline) return undefined;
+        const pushOnly = trigger === "pause" || trigger === "close" || trigger === "close-reader";
+        if (pushOnly && summary.pendingChangesCount === 0) return undefined;
+      }
+
+      const localSourceIdBefore = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const localEpochBefore = localSourceIdBefore ? localReader?.getInteractionEpoch() ?? 0 : 0;
+      const extSourceIdBefore = state.screen === "external-reader" ? state.activeSession?.sourceId ?? null : null;
+      const extTokenBefore = extSourceIdBefore ? navigation.capture(extSourceIdBefore) : undefined;
+
+      try {
+        const response = await ipc.syncNow({
+          targetId,
+          backend: state.syncBackend,
+          accountId: state.syncAccountId || null,
+          directoryPath: state.syncDirectory.trim() || null,
+        });
+
+        const activeLocalId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+        const activeLocalSigBefore = activeLocalId ? positionSignature(savedSource(activeLocalId)?.position) : "";
+        const activeExtId = state.screen === "external-reader" ? state.activeSession?.sourceId ?? null : null;
+        const activeExtSigBefore = activeExtId ? positionSignature(savedSource(activeExtId)?.position) : "";
+
+        syncRequest += 1;
+        applySyncState(targetId, response.state, response.works);
+
+        if (!manual && response.state.conflicts.length > 0) {
+          actions.setNotice(`同步發現 ${response.state.conflicts.length} 筆衝突，請前往「同步」分頁處理。`);
+        }
+
+        const findUpdatedSource = (sourceId: string) =>
+          response.works.flatMap((w) => w.editions.flatMap((e) => e.sources))
+            .find((s) => s.sourceId === sourceId);
+
+        if (activeLocalId && state.screen === "local-reader" && state.activeLocalSource?.sourceId === activeLocalId) {
+          const updated = findUpdatedSource(activeLocalId);
+          if (updated) {
+            setState((draft) => {
+              if (draft.activeLocalSource?.sourceId === activeLocalId) {
+                draft.activeLocalSource = updated;
+              }
+            });
+            const expectedEpoch = activeLocalId === localSourceIdBefore ? localEpochBefore : 0;
+            if (
+              localReader
+              && localReader.getInteractionEpoch() === expectedEpoch
+              && positionSignature(updated.position) !== activeLocalSigBefore
+            ) {
+              const jumped = await localReader.applySyncedSource(updated);
+              if (jumped) actions.setNotice("已同步最新閱讀進度");
+            }
+          }
+        }
+
+        if (activeExtId && state.screen === "external-reader" && state.activeSession?.sourceId === activeExtId && !pendingRestore) {
+          const navUnchanged = activeExtId === extSourceIdBefore
+            ? Boolean(extTokenBefore && current(extTokenBefore))
+            : true;
+          const updated = findUpdatedSource(activeExtId);
+          if (navUnchanged && updated?.position && positionSignature(updated.position) !== activeExtSigBefore) {
+            await restoreSession(updated.sourceId, updated.position.url || updated.url);
+            actions.setNotice("已同步最新閱讀進度");
+          }
+        }
+
+        return response;
+      } catch (error) {
+        await actions.refreshSyncState().catch(() => undefined);
+        if (manual) throw error;
+        console.warn(`[autoSync:${trigger}] failed:`, error);
+        return undefined;
+      }
+    },
+  });
 
   const navigation = createNavigationGuard();
   let probeRequest = 0;
@@ -464,6 +581,7 @@ export function createAppStore(): AppStoreValue {
     },
 
     setSyncSettings(backend, accountId, directory) {
+      syncCoordinator.resetCooldown();
       setState((draft) => {
         draft.syncBackend = backend;
         draft.syncAccountId = accountId;
@@ -490,18 +608,11 @@ export function createAppStore(): AppStoreValue {
     },
 
     async syncNow() {
-      const targetId = actions.syncTargetId();
-      try {
-        const response = await ipc.syncNow({
-          targetId, backend: state.syncBackend, accountId: state.syncAccountId || null,
-          directoryPath: state.syncDirectory.trim() || null,
-        });
-        syncRequest += 1;
-        applySyncState(targetId, response.state, response.works);
-      } catch (error) {
-        await actions.refreshSyncState();
-        throw error;
-      }
+      await syncCoordinator.request("manual");
+    },
+
+    async autoSync(reason) {
+      await syncCoordinator.request(reason);
     },
 
     async syncManualChecks() {
@@ -571,6 +682,36 @@ export function createAppStore(): AppStoreValue {
       if (state.screen === "external-reader") await checkpointExternal(observe && Boolean(state.activeSession?.sourceId));
     },
 
+    async handleAppPause() {
+      try {
+        await actions.checkpoint(true);
+      } catch (error) {
+        actions.setNotice(String(error));
+      }
+      await actions.autoSync("pause");
+    },
+
+    async handleAppResume() {
+      actions.resizeReader();
+      await actions.autoSync("resume");
+    },
+
+    async handleAppClose(requestId: number) {
+      try {
+        await withTimeout(
+          actions.checkpoint(true).catch((error) => {
+            console.warn("[appClose] checkpoint failed:", error);
+          }),
+          CLOSE_CHECKPOINT_WAIT_MS,
+        );
+        await withTimeout(actions.autoSync("close"), CLOSE_SYNC_WAIT_MS);
+      } finally {
+        await ipc.finishAppClose(requestId).catch((error) => {
+          console.warn("[appClose] finishAppClose failed:", error);
+        });
+      }
+    },
+
     async requestBack(requestId) {
       if (backPending) {
         if (requestId !== undefined) await ipc.allowSystemBack(requestId, true);
@@ -605,6 +746,8 @@ export function createAppStore(): AppStoreValue {
 
     async switchScreen(target: Screen) {
       if (!DEV_CHECKS_ENABLED && target === "stage1-checks") return;
+      const leavingReader =
+        (state.screen === "local-reader" || state.screen === "external-reader") && state.screen !== target;
       if (state.screen !== target) {
         try {
           await actions.checkpoint(true);
@@ -636,20 +779,36 @@ export function createAppStore(): AppStoreValue {
         draft.screen = target;
       });
       if (target === "external-reader") scheduleProbe();
+      if (leavingReader) void actions.autoSync("close-reader");
     },
 
     async openLocalReaderForSource(source, result, contentChanged = false) {
       const openReq = ++localOpenRequest;
-      if (source.contentMissing) {
-        const boundAccount = source.metadataPlaceholder && source.davAccountId && source.davHref
-          ? state.bookAccounts.find((item) => item.accountId === source.davAccountId)
+      if (
+        (state.screen === "local-reader" && state.activeLocalSource?.sourceId !== source.sourceId)
+        || state.screen === "external-reader"
+      ) {
+        await actions.checkpoint(true).catch((error) => {
+          console.warn("[openLocalReaderForSource] checkpoint failed:", error);
+        });
+        if (openReq !== localOpenRequest) return;
+      }
+      let targetSource = source;
+      if (!result && canAutoSync()) {
+        await withTimeout(actions.autoSync("open-book"), OPEN_BOOK_SYNC_WAIT_MS);
+        if (openReq !== localOpenRequest) return;
+        targetSource = savedSource(source.sourceId) ?? source;
+      }
+      if (targetSource.contentMissing) {
+        const boundAccount = targetSource.metadataPlaceholder && targetSource.davAccountId && targetSource.davHref
+          ? state.bookAccounts.find((item) => item.accountId === targetSource.davAccountId)
           : undefined;
         let initialPreview: (RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> }) | undefined;
-        if (boundAccount && source.davHref && !downloadActive) {
+        if (boundAccount && targetSource.davHref && !downloadActive) {
           const requestInput: Omit<CacheWebDavBookInput, "requestId"> = {
             accountId: boundAccount.accountId,
-            href: source.davHref,
-            sourceId: source.sourceId,
+            href: targetSource.davHref,
+            sourceId: targetSource.sourceId,
             forceRefresh: true,
           };
           try {
@@ -658,7 +817,7 @@ export function createAppStore(): AppStoreValue {
             if (openReq !== localOpenRequest) return;
             if (!response.confirmationRequired) {
               if (response.cached.entry.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
-              await actions.openBoundBook(source.sourceId, response);
+              await actions.openBoundBook(targetSource.sourceId, response);
               return;
             }
             initialPreview = {
@@ -675,7 +834,7 @@ export function createAppStore(): AppStoreValue {
         }
         if (openReq !== localOpenRequest) return;
         setState((draft) => {
-          draft.dialog = { kind: "missing-content", sourceId: source.sourceId, initialPreview };
+          draft.dialog = { kind: "missing-content", sourceId: targetSource.sourceId, initialPreview };
         });
         return;
       }
@@ -689,7 +848,7 @@ export function createAppStore(): AppStoreValue {
       }
       setState((draft) => {
         draft.activeSession = null;
-        draft.activeLocalSource = source;
+        draft.activeLocalSource = targetSource;
         draft.localOpenResult = result ?? null;
         draft.localContentChanged = contentChanged;
         draft.bindSourceId = null;
@@ -703,12 +862,18 @@ export function createAppStore(): AppStoreValue {
         await actions.openLocalReaderForSource(source);
         return;
       }
-      localOpenRequest++;
-      const targetUrl = source.position?.url || source.url;
+      const openReq = ++localOpenRequest;
+      let targetSource = source;
+      if (canAutoSync()) {
+        await withTimeout(actions.autoSync("open-book"), OPEN_BOOK_SYNC_WAIT_MS);
+        if (openReq !== localOpenRequest) return;
+        targetSource = savedSource(source.sourceId) ?? source;
+      }
+      const targetUrl = targetSource.position?.url || targetSource.url;
       await openSession({
-        providerId: source.providerId, sourceId: source.sourceId, workId: work.workId,
-        targetUrl, currentUrl: targetUrl, title: source.title, author: source.author, directionPref: source.directionPref,
-      }, Boolean(source.position));
+        providerId: targetSource.providerId, sourceId: targetSource.sourceId, workId: work.workId,
+        targetUrl, currentUrl: targetUrl, title: targetSource.title, author: targetSource.author, directionPref: targetSource.directionPref,
+      }, Boolean(targetSource.position));
     },
 
     async openReaderRaw(providerId, url, titleHint) {
@@ -1192,11 +1357,17 @@ export function createAppStore(): AppStoreValue {
 
   // Bootstrap initial state and subscribe to host events
   onSettled(() => {
-    void actions.reloadState();
-    void actions.reloadDavAccounts().catch((error) => actions.setNotice(String(error)));
-    void actions.checkForUpdate(false);
-
     let disposed = false;
+    void Promise.all([
+      actions.reloadState(),
+      actions.reloadDavAccounts().catch((error) => actions.setNotice(String(error))),
+    ]).then(async () => {
+      if (disposed) return;
+      await actions.refreshSyncState().catch((error) => actions.setNotice(String(error)));
+      if (disposed) return;
+      await actions.autoSync("open");
+    });
+    void actions.checkForUpdate(false);
     let unlistenProgress: (() => void) | null = null;
     void onBookCacheProgress((progress) => {
       if (disposed) return;

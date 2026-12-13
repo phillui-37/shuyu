@@ -76,8 +76,13 @@ function Shell() {
 
   onSettled(() => {
     const checkpoint = (observe = false) => void actions.checkpoint(observe).catch((error) => actions.setNotice(String(error)));
-    const pause = () => checkpoint();
-    const visibility = () => { if (document.hidden) pause(); };
+    const pause = () => void actions.handleAppPause();
+    const resume = () => void actions.handleAppResume();
+    const blur = () => checkpoint(false);
+    const visibility = () => {
+      if (document.hidden) pause();
+      else resume();
+    };
     const resize = () => actions.resizeReader();
     const visualViewport = window.visualViewport;
     let disposed = false;
@@ -89,9 +94,15 @@ function Shell() {
     const lifecycle = onAppEvent("app-lifecycle-state", ({ state }) => {
       if (disposed) return;
       if (state === "paused") pause();
-      if (state === "resized" || state === "resumed") resize();
+      if (state === "resumed") resume();
+      if (state === "resized") resize();
     });
     void lifecycle.then(keep).then(async () => {
+      if (disposed) return;
+      keep(await onAppEvent("app-close-requested", ({ requestId }) => {
+        if (disposed) return;
+        void actions.handleAppClose(requestId);
+      }));
       if (disposed) return;
       keep(await onAppEvent("app-back-requested", ({ requestId }) => {
         if (disposed) return;
@@ -123,7 +134,7 @@ function Shell() {
     }).catch((error) => actions.setNotice(String(error)));
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", pause);
-    window.addEventListener("blur", pause);
+    window.addEventListener("blur", blur);
     window.addEventListener("resize", resize);
     window.addEventListener("orientationchange", resize);
     visualViewport?.addEventListener("resize", resize);
@@ -136,7 +147,7 @@ function Shell() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", pause);
-      window.removeEventListener("blur", pause);
+      window.removeEventListener("blur", blur);
       window.removeEventListener("resize", resize);
       window.removeEventListener("orientationchange", resize);
       visualViewport?.removeEventListener("resize", resize);

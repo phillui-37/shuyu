@@ -600,6 +600,8 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       return { handled: mockBackHistory.shift() ?? false };
     case "finish_system_back":
       return;
+    case "finish_app_close":
+      return;
     case "set_reading_mode":
       return;
     case "take_pending_open_file":

@@ -33,6 +33,38 @@ fn epub_error_response(status: u16, msg: &str) -> tauri::http::Response<Vec<u8>>
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+#[cfg(desktop)]
+pub(crate) struct CloseCoordinator {
+    allow_close: std::sync::atomic::AtomicBool,
+    closing: std::sync::atomic::AtomicBool,
+    request_id: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(desktop)]
+impl CloseCoordinator {
+    fn new() -> Self {
+        Self {
+            allow_close: std::sync::atomic::AtomicBool::new(false),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            request_id: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn finish(&self, app: &tauri::AppHandle, request_id: u32) {
+        use std::sync::atomic::Ordering;
+        if self.closing.load(Ordering::Acquire)
+            && self.request_id.load(Ordering::Acquire) == request_id
+            && !self.allow_close.swap(true, Ordering::AcqRel)
+        {
+            if let Some(window) = app.get_window("main") {
+                if window.close().is_err() {
+                    let _ = window.destroy();
+                }
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -129,6 +161,8 @@ pub fn run() {
             app.manage(external_webview::ExternalWebviewState::new(
                 data_dir.join("webview-profile"),
             ));
+            #[cfg(desktop)]
+            app.manage(CloseCoordinator::new());
 
             #[cfg(desktop)]
             {
@@ -148,6 +182,31 @@ pub fn run() {
                 let handle = app.handle().clone();
                 window.on_window_event(move |event| {
                     let state = match event {
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            let coord = handle.state::<CloseCoordinator>();
+                            if coord.allow_close.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            api.prevent_close();
+                            if coord.closing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                return;
+                            }
+                            let req_id =
+                                coord.request_id.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            let _ = handle.emit_to(
+                                "main",
+                                "app-close-requested",
+                                serde_json::json!({ "requestId": req_id }),
+                            );
+                            let watchdog_handle = handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                                watchdog_handle
+                                    .state::<CloseCoordinator>()
+                                    .finish(&watchdog_handle, req_id);
+                            });
+                            return;
+                        }
                         tauri::WindowEvent::Focused(true) => "resumed",
                         tauri::WindowEvent::Focused(false) => "paused",
                         tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
@@ -189,6 +248,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         backend_adapter::close_external_reader,
         backend_adapter::external_reader_back,
         backend_adapter::finish_system_back,
+        backend_adapter::finish_app_close,
         backend_adapter::set_reading_mode,
         backend_adapter::take_pending_open_file,
         backend_adapter::check_for_update,
@@ -241,6 +301,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         backend_adapter::close_external_reader,
         backend_adapter::external_reader_back,
         backend_adapter::finish_system_back,
+        backend_adapter::finish_app_close,
         backend_adapter::set_reading_mode,
         backend_adapter::take_pending_open_file,
         backend_adapter::check_for_update,
