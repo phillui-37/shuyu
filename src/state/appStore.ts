@@ -46,6 +46,12 @@ import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
 import { applyBookCacheProgress, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
 import { DEV_CHECKS_ENABLED } from "../devChecks";
+import {
+  createReminderQueue,
+  STICKY_REMINDER_WATCHDOG_MS,
+  type ReaderReminder,
+  type ReaderReminderInput,
+} from "../reader/readingHud";
 
 type LocalLifecycle = {
   dismissTools: () => boolean;
@@ -53,6 +59,8 @@ type LocalLifecycle = {
   resize: () => void;
   getInteractionEpoch: () => number;
   applySyncedSource: (source: SourceRecord) => Promise<boolean>;
+  onAppPaused?: () => void;
+  onAppResumed?: () => void;
 };
 
 export type Screen =
@@ -109,6 +117,7 @@ export interface AppStoreState {
     uploaded: boolean;
   } | null;
   notice: string;
+  activeReaderReminder: ReaderReminder | null;
   dialog: ActiveDialog;
   updateInfo: UpdateCheckResult | null;
   updateChecking: boolean;
@@ -118,6 +127,8 @@ export interface AppStoreState {
 export interface AppStoreActions {
   reloadState: () => Promise<void>;
   setNotice: (msg: string) => void;
+  pushReaderReminder: (input: ReaderReminderInput) => void;
+  clearReaderReminders: () => void;
   requestBack: (requestId?: number) => Promise<void>;
   checkpoint: (observe?: boolean) => Promise<void>;
   autoSync: (reason: Exclude<SyncTrigger, "manual">) => Promise<void>;
@@ -229,6 +240,7 @@ export function createAppStore(): AppStoreValue {
     syncState: null,
     manualChecksLastSync: null,
     notice: "",
+    activeReaderReminder: null,
     dialog: { kind: "none" },
     updateInfo: null,
     updateChecking: false,
@@ -275,7 +287,43 @@ export function createAppStore(): AppStoreValue {
   let accountsRequest = 0;
   let updateRequest = 0;
   let localOpenRequest = 0;
+  let openBookPending = false;
   let downloadActive = false;
+  const reminderQueue = createReminderQueue();
+  let reminderTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function syncActiveReminderToStore() {
+    clearTimeout(reminderTimer);
+    reminderTimer = undefined;
+    const currentReminder = reminderQueue.active();
+    setState((draft) => {
+      draft.activeReaderReminder = currentReminder;
+    });
+    if (!currentReminder) return;
+    const timeoutMs = currentReminder.sticky
+      ? STICKY_REMINDER_WATCHDOG_MS
+      : currentReminder.durationMs + 250;
+    const activeId = currentReminder.id;
+    reminderTimer = setTimeout(() => {
+      reminderQueue.dismiss(activeId);
+      syncActiveReminderToStore();
+    }, timeoutMs);
+  }
+
+  function pushReaderReminderInternal(input: ReaderReminderInput) {
+    if (state.boot.settings.remindersEnabled === false) return;
+    reminderQueue.push(input);
+    syncActiveReminderToStore();
+  }
+
+  function clearReaderRemindersInternal() {
+    clearTimeout(reminderTimer);
+    reminderTimer = undefined;
+    reminderQueue.clearAll();
+    setState((draft) => {
+      draft.activeReaderReminder = null;
+    });
+  }
 
   const OPEN_BOOK_SYNC_WAIT_MS = 2500;
   const CLOSE_CHECKPOINT_WAIT_MS = 2000;
@@ -320,6 +368,18 @@ export function createAppStore(): AppStoreValue {
       const localEpochBefore = localSourceIdBefore ? localReader?.getInteractionEpoch() ?? 0 : 0;
       const extSourceIdBefore = state.screen === "external-reader" ? state.activeSession?.sourceId ?? null : null;
       const extTokenBefore = extSourceIdBefore ? navigation.capture(extSourceIdBefore) : undefined;
+      const shouldShowSyncReminder =
+        (state.screen === "local-reader" && trigger !== "pause" && trigger !== "close")
+        || trigger === "open-book";
+
+      if (shouldShowSyncReminder) {
+        pushReaderReminderInternal({
+          group: "sync",
+          text: "同步進度中…",
+          tone: "info",
+          sticky: true,
+        });
+      }
 
       try {
         const response = await ipc.syncNow({
@@ -345,6 +405,7 @@ export function createAppStore(): AppStoreValue {
           response.works.flatMap((w) => w.editions.flatMap((e) => e.sources))
             .find((s) => s.sourceId === sourceId);
 
+        let localJumped = false;
         if (activeLocalId && state.screen === "local-reader" && state.activeLocalSource?.sourceId === activeLocalId) {
           const updated = findUpdatedSource(activeLocalId);
           if (updated) {
@@ -360,7 +421,10 @@ export function createAppStore(): AppStoreValue {
               && positionSignature(updated.position) !== activeLocalSigBefore
             ) {
               const jumped = await localReader.applySyncedSource(updated);
-              if (jumped) actions.setNotice("已同步最新閱讀進度");
+              if (jumped) {
+                localJumped = true;
+                actions.setNotice("已同步最新閱讀進度");
+              }
             }
           }
         }
@@ -376,9 +440,59 @@ export function createAppStore(): AppStoreValue {
           }
         }
 
+        const canShowFinishReminder =
+          trigger !== "pause"
+          && trigger !== "close"
+          && (state.screen === "local-reader" || (trigger === "open-book" && openBookPending));
+
+        if (canShowFinishReminder) {
+          if (response.state.conflicts.length > 0) {
+            pushReaderReminderInternal({
+              group: "sync",
+              text: `發現 ${response.state.conflicts.length} 筆同步衝突，請到「同步」處理`,
+              tone: "warn",
+            });
+          } else if (localJumped) {
+            pushReaderReminderInternal({
+              group: "sync",
+              text: "已同步最新閱讀進度",
+              tone: "success",
+            });
+          } else if (response.state.offline) {
+            pushReaderReminderInternal({
+              group: "sync",
+              text: "離線模式，進度已暫存本機",
+              tone: "warn",
+            });
+          } else {
+            pushReaderReminderInternal({
+              group: "sync",
+              text: "進度同步完成",
+              tone: "success",
+            });
+          }
+        } else if (shouldShowSyncReminder) {
+          reminderQueue.clearGroup("sync");
+          syncActiveReminderToStore();
+        }
+
         return response;
       } catch (error) {
         await actions.refreshSyncState().catch(() => undefined);
+        const canShowErrorReminder =
+          trigger !== "pause"
+          && trigger !== "close"
+          && (state.screen === "local-reader" || (trigger === "open-book" && openBookPending));
+        if (canShowErrorReminder) {
+          pushReaderReminderInternal({
+            group: "sync",
+            text: "進度同步失敗，已保留本機進度",
+            tone: "warn",
+          });
+        } else if (shouldShowSyncReminder) {
+          reminderQueue.clearGroup("sync");
+          syncActiveReminderToStore();
+        }
         if (manual) throw error;
         console.warn(`[autoSync:${trigger}] failed:`, error);
         return undefined;
@@ -668,6 +782,14 @@ export function createAppStore(): AppStoreValue {
       });
     },
 
+    pushReaderReminder(input: ReaderReminderInput) {
+      pushReaderReminderInternal(input);
+    },
+
+    clearReaderReminders() {
+      clearReaderRemindersInternal();
+    },
+
     registerLocalReader(reader) {
       localReader = reader;
       return () => { if (localReader === reader) localReader = undefined; };
@@ -683,6 +805,7 @@ export function createAppStore(): AppStoreValue {
     },
 
     async handleAppPause() {
+      localReader?.onAppPaused?.();
       try {
         await actions.checkpoint(true);
       } catch (error) {
@@ -692,6 +815,7 @@ export function createAppStore(): AppStoreValue {
     },
 
     async handleAppResume() {
+      localReader?.onAppResumed?.();
       actions.resizeReader();
       await actions.autoSync("resume");
     },
@@ -757,6 +881,10 @@ export function createAppStore(): AppStoreValue {
         }
       }
       localOpenRequest++;
+      openBookPending = false;
+      if (state.screen === "local-reader" && target !== "local-reader") {
+        clearReaderRemindersInternal();
+      }
       if (state.screen === "external-reader" && target !== "external-reader") invalidateNavigation();
       if (state.activeSession && target !== "external-reader" && target !== "sources") {
         try {
@@ -795,7 +923,12 @@ export function createAppStore(): AppStoreValue {
       }
       let targetSource = source;
       if (!result && canAutoSync()) {
-        await withTimeout(actions.autoSync("open-book"), OPEN_BOOK_SYNC_WAIT_MS);
+        openBookPending = true;
+        try {
+          await withTimeout(actions.autoSync("open-book"), OPEN_BOOK_SYNC_WAIT_MS);
+        } finally {
+          if (openReq === localOpenRequest) openBookPending = false;
+        }
         if (openReq !== localOpenRequest) return;
         targetSource = savedSource(source.sourceId) ?? source;
       }
@@ -833,6 +966,7 @@ export function createAppStore(): AppStoreValue {
           }
         }
         if (openReq !== localOpenRequest) return;
+        clearReaderRemindersInternal();
         setState((draft) => {
           draft.dialog = { kind: "missing-content", sourceId: targetSource.sourceId, initialPreview };
         });
@@ -855,6 +989,13 @@ export function createAppStore(): AppStoreValue {
         draft.dialog = { kind: "none" };
         draft.screen = "local-reader";
       });
+      if (state.syncState?.offline) {
+        pushReaderReminderInternal({
+          group: "sync",
+          text: "離線模式，進度已暫存本機",
+          tone: "warn",
+        });
+      }
     },
 
     async openReaderForSource(source: SourceRecord, work: WorkSummary) {
@@ -1206,6 +1347,9 @@ export function createAppStore(): AppStoreValue {
       setState((draft) => {
         draft.boot.settings = settings;
       });
+      if (settings.remindersEnabled === false) {
+        clearReaderRemindersInternal();
+      }
     },
 
     openExternalTools() {

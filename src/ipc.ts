@@ -5,6 +5,7 @@
 import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  BatteryStatus,
   BookCacheProgress,
   CacheWebDavBookInput,
   RecoveryConfirmation,
@@ -79,6 +80,7 @@ interface CommandMap {
   finish_app_close: { args: { requestId: number }; result: void };
   set_reading_mode: { args: { reading: boolean }; result: void };
   take_pending_open_file: { args: undefined; result: { path: string; fileName: string } | null };
+  get_battery_status: { args: undefined; result: BatteryStatus };
   check_for_update: { args: { force?: boolean }; result: UpdateCheckResult };
   open_external_url: { args: { url: string }; result: void };
   close_external_reader: { args: undefined; result: void };
@@ -184,6 +186,7 @@ export const ipc = {
   finishAppClose: (requestId: number) => call("finish_app_close", { requestId }),
   setReadingMode: (reading: boolean) => call("set_reading_mode", { reading }),
   takePendingOpenFile: () => call("take_pending_open_file", undefined),
+  getBatteryStatus: () => call("get_battery_status", undefined),
   checkForUpdate: (force = false) => call("check_for_update", { force }),
   openExternalUrl: (url: string) => call("open_external_url", { url }),
   closeExternalReader: () => call("close_external_reader", undefined),

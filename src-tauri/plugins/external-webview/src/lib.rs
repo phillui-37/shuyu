@@ -198,6 +198,13 @@ pub struct PendingOpenFile {
     pub file_name: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryStatusPayload {
+    pub level_percent: Option<u8>,
+    pub charging: Option<bool>,
+}
+
 #[cfg(target_os = "android")]
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,4 +270,16 @@ pub async fn take_pending_open_file<R: Runtime>(
         }
         _ => None,
     })
+}
+
+#[cfg(target_os = "android")]
+pub async fn get_battery_status<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<BatteryStatusPayload, String> {
+    use tauri::Manager as _;
+    app.state::<AndroidPlugin<R>>()
+        .0
+        .run_mobile_plugin_async("getBatteryStatus", ())
+        .await
+        .map_err(|error| error.to_string())
 }

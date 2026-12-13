@@ -1128,6 +1128,23 @@ pub async fn take_pending_open_file(
 }
 
 #[tauri::command]
+pub async fn get_battery_status(app: AppHandle) -> Result<crate::battery::BatteryStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        let payload = tauri_plugin_external_webview::get_battery_status(&app).await?;
+        Ok(crate::battery::BatteryStatus {
+            level_percent: payload.level_percent,
+            charging: payload.charging,
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(crate::battery::read_desktop_battery_status().await)
+    }
+}
+
+#[tauri::command]
 pub async fn check_for_update(
     force: Option<bool>,
     adapter: State<'_, BackendAdapter>,

@@ -2,9 +2,12 @@ package xyz.kgyproduction.shuyu.externalwebview
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -329,6 +332,46 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
             readingMode = args.reading
             applySystemBars()
             invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun getBatteryStatus(invoke: Invoke) {
+        try {
+            val intent = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            var levelPercent: Int? = null
+            var charging: Boolean? = null
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) {
+                    levelPercent = ((level * 100) / scale).coerceIn(0, 100)
+                }
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                charging = when (status) {
+                    BatteryManager.BATTERY_STATUS_CHARGING,
+                    BatteryManager.BATTERY_STATUS_FULL -> true
+                    BatteryManager.BATTERY_STATUS_DISCHARGING,
+                    BatteryManager.BATTERY_STATUS_NOT_CHARGING -> false
+                    else -> null
+                }
+            }
+            if (levelPercent == null) {
+                val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                val cap = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: Int.MIN_VALUE
+                if (cap in 0..100) {
+                    levelPercent = cap
+                }
+            }
+            val result = JSObject()
+            if (levelPercent != null) result.put("levelPercent", levelPercent) else result.put("levelPercent", JSONObject.NULL)
+            if (charging != null) result.put("charging", charging) else result.put("charging", JSONObject.NULL)
+            invoke.resolve(result)
+        } catch (_: Exception) {
+            invoke.resolve(JSObject().apply {
+                put("levelPercent", JSONObject.NULL)
+                put("charging", JSONObject.NULL)
+            })
         }
     }
 

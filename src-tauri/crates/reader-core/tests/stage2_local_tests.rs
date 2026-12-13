@@ -10,9 +10,9 @@ use reader_core::local::{
     normalize_language_tag, read_epub_image_asset, validate_isbn,
 };
 use reader_core::{
-    CandidateMatchKind, IdentifierQuality, PageTurnDirection, PositionPrecision, ReaderStore,
-    ReadingDirection, ReaderFontFamily, ReaderSettings, SourcePosition, SourceRelation, SpreadMode,
-    UpsertSourceInput, WorkStatus,
+    CandidateMatchKind, IdentifierQuality, PageTurnDirection, PositionPrecision, ReaderHudMetric,
+    ReaderStore, ReadingDirection, ReaderFontFamily, ReaderSettings, SourcePosition, SourceRelation,
+    SpreadMode, UpsertSourceInput, WorkStatus,
 };
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -356,6 +356,7 @@ fn stage2_settings_and_cover_persist_across_reopen() {
             font_size: 42,
             font_family: ReaderFontFamily::Sans,
             page_turn_direction: PageTurnDirection::Ltr,
+            ..Default::default()
         };
         settings.clamp();
         assert_eq!(settings.font_size, 28);
@@ -363,6 +364,7 @@ fn stage2_settings_and_cover_persist_across_reopen() {
             font_size: 23,
             font_family: ReaderFontFamily::Sans,
             page_turn_direction: PageTurnDirection::Ltr,
+            ..Default::default()
         }).unwrap();
         let works = store.upsert_source_and_position(UpsertSourceInput {
             source_id: None,
@@ -397,10 +399,70 @@ fn stage2_settings_and_cover_persist_across_reopen() {
             font_size: 23,
             font_family: ReaderFontFamily::Sans,
             page_turn_direction: PageTurnDirection::Ltr,
+            ..Default::default()
         }
     );
     let work = store.get_work(&work_id).unwrap().unwrap();
     assert_eq!(work.cover_data_url.as_deref(), Some(cover));
+}
+
+#[test]
+fn stage2_reader_settings_hud_defaults_and_clamping() {
+    let legacy: ReaderSettings =
+        serde_json::from_str(r#"{"fontSize":20,"fontFamily":"sans"}"#).unwrap();
+    assert_eq!(legacy.font_size, 20);
+    assert_eq!(legacy.font_family, ReaderFontFamily::Sans);
+    assert_eq!(legacy.page_turn_direction, PageTurnDirection::Auto);
+    assert!(legacy.hud_enabled);
+    assert_eq!(
+        legacy.hud_metrics,
+        vec![ReaderHudMetric::Clock, ReaderHudMetric::ContinuousTime]
+    );
+    assert!(legacy.reminders_enabled);
+    assert_eq!(legacy.rest_reminder_minutes, 45);
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("hud-settings.db");
+    let store = ReaderStore::open(&db_path, None).unwrap();
+    store
+        .save_reader_settings(ReaderSettings {
+            font_size: 19,
+            font_family: ReaderFontFamily::Serif,
+            page_turn_direction: PageTurnDirection::Auto,
+            hud_enabled: true,
+            hud_metrics: vec![
+                ReaderHudMetric::Battery,
+                ReaderHudMetric::Clock,
+                ReaderHudMetric::Battery,
+                ReaderHudMetric::ReadSpeed,
+            ],
+            reminders_enabled: true,
+            rest_reminder_minutes: 999,
+        })
+        .unwrap();
+    let clamped = store.get_reader_settings().unwrap();
+    assert_eq!(
+        clamped.hud_metrics,
+        vec![ReaderHudMetric::Battery, ReaderHudMetric::Clock]
+    );
+    assert_eq!(clamped.rest_reminder_minutes, 180);
+
+    store
+        .save_reader_settings(ReaderSettings {
+            font_size: 18,
+            font_family: ReaderFontFamily::Serif,
+            page_turn_direction: PageTurnDirection::Rtl,
+            hud_enabled: false,
+            hud_metrics: vec![],
+            reminders_enabled: false,
+            rest_reminder_minutes: 0,
+        })
+        .unwrap();
+    let disabled = store.get_reader_settings().unwrap();
+    assert!(!disabled.hud_enabled);
+    assert!(disabled.hud_metrics.is_empty());
+    assert!(!disabled.reminders_enabled);
+    assert_eq!(disabled.rest_reminder_minutes, 0);
 }
 
 #[test]

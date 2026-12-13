@@ -114,6 +114,30 @@ pub enum PageTurnDirection {
     Ltr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReaderHudMetric {
+    Clock,
+    ReadSpeed,
+    ContinuousTime,
+    ChapterRemainingPages,
+    ChapterEta,
+    BookEta,
+    Battery,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hud_metrics() -> Vec<ReaderHudMetric> {
+    vec![ReaderHudMetric::Clock, ReaderHudMetric::ContinuousTime]
+}
+
+fn default_rest_reminder_minutes() -> u32 {
+    45
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReaderSettings {
@@ -121,6 +145,14 @@ pub struct ReaderSettings {
     pub font_family: ReaderFontFamily,
     #[serde(default)]
     pub page_turn_direction: PageTurnDirection,
+    #[serde(default = "default_true")]
+    pub hud_enabled: bool,
+    #[serde(default = "default_hud_metrics")]
+    pub hud_metrics: Vec<ReaderHudMetric>,
+    #[serde(default = "default_true")]
+    pub reminders_enabled: bool,
+    #[serde(default = "default_rest_reminder_minutes")]
+    pub rest_reminder_minutes: u32,
 }
 
 impl Default for ReaderSettings {
@@ -129,6 +161,10 @@ impl Default for ReaderSettings {
             font_size: 19,
             font_family: ReaderFontFamily::Serif,
             page_turn_direction: PageTurnDirection::Auto,
+            hud_enabled: default_true(),
+            hud_metrics: default_hud_metrics(),
+            reminders_enabled: default_true(),
+            rest_reminder_minutes: default_rest_reminder_minutes(),
         }
     }
 }
@@ -136,6 +172,17 @@ impl Default for ReaderSettings {
 impl ReaderSettings {
     pub fn clamp(&mut self) {
         self.font_size = self.font_size.clamp(14, 28);
+        let mut deduped = Vec::with_capacity(2);
+        for metric in self.hud_metrics.iter().copied() {
+            if !deduped.contains(&metric) {
+                deduped.push(metric);
+                if deduped.len() == 2 {
+                    break;
+                }
+            }
+        }
+        self.hud_metrics = deduped;
+        self.rest_reminder_minutes = self.rest_reminder_minutes.min(180);
     }
 }
 
