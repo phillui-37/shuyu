@@ -28,6 +28,7 @@ import {
   resolveWinTargetSpec,
 } from "../../scripts/build-win.mjs";
 import {
+  discoverJavaHomeCandidates,
   extractWindowsSymlinkFallbackSource,
   parseAndroidBuildArgs,
   resolveAndroidTargetSpec,
@@ -664,12 +665,13 @@ test("android packaging replaces unsupported JAVA_HOME (e.g. JDK 27) with a Grad
     const jre21 = makeJdk("jre21", "21.0.13.1", false, false);
     const jdk21 = makeJdk("jdk21", "21.0.13.1", true);
     const jdk25 = makeJdk("jdk25", "25.0.1");
+    const jdk26 = makeJdk("jdk26", "26");
     const jdk27 = makeJdk("jdk27", "27.0.1.1", true);
 
-    // Unsupported JDK 27 falls back to JDK 21 over older JDKs.
+    // Unsupported JDK 27 falls back to JDK 21 over older JDKs and non-LTS JDK 26.
     const fallback = resolveGradleJavaHome(
       { JAVA_HOME: jdk27.base },
-      [jdk8.base, jdk11.base, jdk17.base, jdk21.base],
+      [jdk8.base, jdk11.base, jdk17.base, jdk26.base, jdk21.base],
     );
     assert.deepEqual(fallback, {
       javaHome: jdk21.home,
@@ -678,6 +680,56 @@ test("android packaging replaces unsupported JAVA_HOME (e.g. JDK 27) with a Grad
       previousJavaHome: jdk27.base,
       previousMajor: 27,
     });
+
+    // JDK 26 is accepted directly (Gradle 9.6.1 runtime) and used as fallback if no 21-25 JDK exists.
+    assert.deepEqual(resolveGradleJavaHome({ JAVA_HOME: jdk26.base }, [jdk21.base]), {
+      javaHome: jdk26.base,
+      major: 26,
+      overridden: false,
+    });
+    assert.deepEqual(resolveGradleJavaHome({ JAVA_HOME: jdk27.base }, [jdk17.base, jdk26.base]), {
+      javaHome: jdk26.home,
+      major: 26,
+      overridden: true,
+      previousJavaHome: jdk27.base,
+      previousMajor: 27,
+    });
+
+    // Windows Scoop auto-discovery finds <SCOOP>/apps/*/current JDK installs.
+    const scoopRoot = path.join(root, "scoop");
+    const scoopJdk21 = path.join(scoopRoot, "apps", "temurin21-jdk", "current");
+    const scoopJdk27 = path.join(scoopRoot, "apps", "temurin27-jdk", "current");
+    for (const [dir, ver] of [[scoopJdk21, "21.0.10"], [scoopJdk27, "27.0.1"]] as const) {
+      fs.mkdirSync(path.join(dir, "bin"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "bin", "java.exe"), "");
+      fs.writeFileSync(path.join(dir, "bin", "javac.exe"), "");
+      fs.writeFileSync(path.join(dir, "release"), `JAVA_VERSION="${ver}"\n`);
+    }
+    const winCandidates = discoverJavaHomeCandidates("win32", {
+      ProgramFiles: path.join(root, "missing-program-files"),
+      SCOOP: scoopRoot,
+      ProgramData: path.join(root, "missing-program-data"),
+    });
+    assert.ok(winCandidates.includes(scoopJdk21));
+    assert.deepEqual(
+      resolveGradleJavaHome(
+        {
+          JAVA_HOME: scoopJdk27,
+          ProgramFiles: path.join(root, "missing-program-files"),
+          SCOOP: scoopRoot,
+          ProgramData: path.join(root, "missing-program-data"),
+        },
+        undefined,
+        "win32",
+      ),
+      {
+        javaHome: scoopJdk21,
+        major: 21,
+        overridden: true,
+        previousJavaHome: scoopJdk27,
+        previousMajor: 27,
+      },
+    );
 
     // JDK 17 cannot compile Java 21 bytecode, so replace it with JDK 21.
     const replaced = resolveGradleJavaHome({ JAVA_HOME: jdk17.base }, [jdk17.base, jdk21.base]);
@@ -770,7 +822,7 @@ test("android packaging replaces unsupported JAVA_HOME (e.g. JDK 27) with a Grad
     // No compatible fallback throws an actionable error before launching Gradle.
     assert.throws(
       () => resolveGradleJavaHome({ JAVA_HOME: jdk27.base }, [jdk8.base, jdk11.base, jdk17.base]),
-      /Gradle requires JDK 21-25.*JDK 27/,
+      /Gradle requires JDK 21-26.*JDK 27/,
     );
 
     const appGradle = fs.readFileSync(
