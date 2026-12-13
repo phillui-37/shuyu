@@ -1,3 +1,5 @@
+import type { SourcePosition } from "./types";
+
 type BackContext = {
   screen: string;
   dismissOverlay: () => boolean;
@@ -34,6 +36,11 @@ export function createLifecycleSaveCoordinator<T>(
   return {
     update(value: T) {
       latest = { value, key: key(value) };
+    },
+    markSaved(value: T) {
+      const k = key(value);
+      latest = { value, key: k };
+      saved = k;
     },
     flush() {
       running ??= Promise.resolve().then(async () => {
@@ -181,5 +188,132 @@ export function computeSegmentedTextLayout(
     secondary: paired ? (rtl ? leftPane : rightPane) : undefined,
     pagesPerSpread: paired ? 2 : 1,
   };
+}
+
+export function positionSignature(position?: SourcePosition | null): string {
+  if (!position) return "";
+  return JSON.stringify({
+    chapterId: position.chapterId ?? null,
+    url: position.url ?? null,
+    paragraphIndex: position.paragraphIndex ?? null,
+    charOffset: position.charOffset ?? null,
+    firstLineSnippet: position.firstLineSnippet || null,
+    kindleLocation: position.kindleLocation || null,
+    epubCfi: position.epubCfi || null,
+    pageNumber: position.pageNumber ?? null,
+    pageRatio: position.pageRatio ?? null,
+    precision: position.precision,
+  });
+}
+
+export type SyncTrigger =
+  | "open"
+  | "resume"
+  | "open-book"
+  | "pause"
+  | "close"
+  | "close-reader"
+  | "manual";
+
+const TRIGGER_PRIORITY: Record<SyncTrigger, number> = {
+  manual: 5,
+  close: 4,
+  pause: 3,
+  "close-reader": 2,
+  open: 1,
+  resume: 1,
+  "open-book": 1,
+};
+
+function isPullTrigger(trigger: SyncTrigger): boolean {
+  return trigger === "open" || trigger === "resume" || trigger === "open-book";
+}
+
+export function createAutoSyncCoordinator<T>(options: {
+  run: (trigger: SyncTrigger) => Promise<T | undefined>;
+  cooldownMs?: number;
+  now?: () => number;
+}) {
+  const cooldownMs = options.cooldownMs ?? 2000;
+  const now = options.now ?? (() => Date.now());
+  let inFlight: Promise<T | undefined> | undefined;
+  let pendingTrigger: SyncTrigger | undefined;
+  let pendingPromise: Promise<T | undefined> | undefined;
+  let lastCompletedAt = Number.NEGATIVE_INFINITY;
+  let lastSucceeded = false;
+
+  const execute = (trigger: SyncTrigger): Promise<T | undefined> => {
+    const run = Promise.resolve().then(async () => {
+      try {
+        const result = await options.run(trigger);
+        if (result !== undefined) {
+          lastCompletedAt = now();
+          lastSucceeded = true;
+        }
+        return result;
+      } catch (error) {
+        lastSucceeded = false;
+        throw error;
+      } finally {
+        if (inFlight === run) inFlight = undefined;
+      }
+    });
+    inFlight = run;
+    return run;
+  };
+
+  return {
+    request(trigger: SyncTrigger): Promise<T | undefined> {
+      if (inFlight) {
+        if (isPullTrigger(trigger)) {
+          return pendingPromise ?? inFlight;
+        }
+        if (!pendingTrigger || TRIGGER_PRIORITY[trigger] >= TRIGGER_PRIORITY[pendingTrigger]) {
+          pendingTrigger = trigger;
+        }
+        if (!pendingPromise) {
+          const wait = inFlight;
+          pendingPromise = wait
+            .catch(() => undefined)
+            .then(() => {
+              const next = pendingTrigger;
+              pendingTrigger = undefined;
+              pendingPromise = undefined;
+              if (!next) return undefined;
+              return execute(next);
+            });
+        }
+        return pendingPromise;
+      }
+
+      if ((trigger === "resume" || trigger === "open-book") && lastSucceeded && now() - lastCompletedAt < cooldownMs) {
+        return Promise.resolve(undefined);
+      }
+
+      return execute(trigger);
+    },
+    resetCooldown() {
+      lastCompletedAt = Number.NEGATIVE_INFINITY;
+      lastSucceeded = false;
+    },
+  };
+}
+
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ timedOut: boolean; value?: T }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ timedOut: true }>((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      timeout,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 

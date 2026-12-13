@@ -76,6 +76,7 @@ interface CommandMap {
   set_external_reader_visible: { args: { visible: boolean; headerHeightLogical?: number }; result: void };
   external_reader_back: { args: undefined; result: { handled: boolean } };
   finish_system_back: { args: { requestId: number; handled: boolean; accepted?: boolean }; result: void };
+  finish_app_close: { args: { requestId: number }; result: void };
   set_reading_mode: { args: { reading: boolean }; result: void };
   take_pending_open_file: { args: undefined; result: { path: string; fileName: string } | null };
   check_for_update: { args: { force?: boolean }; result: UpdateCheckResult };
@@ -180,6 +181,7 @@ export const ipc = {
   externalReaderBack: () => call("external_reader_back", undefined),
   ackBackRequest: (requestId: number) => call("finish_system_back", { requestId, handled: false, accepted: true }),
   allowSystemBack: (requestId: number, handled: boolean) => call("finish_system_back", { requestId, handled }),
+  finishAppClose: (requestId: number) => call("finish_app_close", { requestId }),
   setReadingMode: (reading: boolean) => call("set_reading_mode", { reading }),
   takePendingOpenFile: () => call("take_pending_open_file", undefined),
   checkForUpdate: (force = false) => call("check_for_update", { force }),
@@ -283,6 +285,7 @@ export async function onExternalReaderNavigated(
 
 export interface AppEvents {
   "app-back-requested": { requestId: number };
+  "app-close-requested": { requestId: number };
   "app-lifecycle-state": { state: "paused" | "resumed" | "resized" };
   "app-safe-area-changed": { top: number; right: number; bottom: number; left: number };
   "app-open-local-file": { path: string; fileName: string };

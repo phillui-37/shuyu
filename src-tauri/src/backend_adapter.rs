@@ -1088,6 +1088,22 @@ pub async fn finish_system_back(
 }
 
 #[tauri::command]
+pub async fn finish_app_close(app: AppHandle, request_id: u32) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager as _;
+        if let Some(coord) = app.try_state::<crate::CloseCoordinator>() {
+            coord.finish(&app, request_id);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, request_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn set_reading_mode(app: AppHandle, reading: bool) -> Result<(), String> {
     #[cfg(target_os = "android")]
     return tauri_plugin_external_webview::set_reading_mode(&app, reading).await;

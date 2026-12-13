@@ -1,6 +1,6 @@
 [package]
 name = "shuyu"
-version = "0.2.0"
+version = "0.3.0"
 description = "Shuyu - Cross-platform e-book and web reader"
 edition = "2021"
 rust-version = "1.90"

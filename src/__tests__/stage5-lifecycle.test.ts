@@ -6,11 +6,15 @@ import test from "node:test";
 import {
   computeSegmentedTextLayout,
   computeSpreadLayout,
+  createAutoSyncCoordinator,
   createExternalCheckpoint,
   createLifecycleSaveCoordinator,
   createReflowCoordinator,
   dispatchBackNavigation,
   dispatchSystemBackRequest,
+  positionSignature,
+  withTimeout,
+  type SyncTrigger,
 } from "../stage5-lifecycle.ts";
 import { ipc } from "../ipc.ts";
 import { LocalReaderEngine } from "../reader/localReaderEngine.ts";
@@ -1007,5 +1011,326 @@ test("portable binary resolution checks PE architecture and prefers the newest m
     assert.equal(resolvePortableReleaseExe(root, "x64"), nativeExe);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("positionSignature ignores updatedAt and layout differences while detecting reading progress changes", () => {
+  const base: SourcePosition = {
+    chapterId: "3",
+    url: "sample://book.epub",
+    paragraphIndex: 4,
+    charOffset: 120,
+    firstLineSnippet: "月光照在月台上",
+    epubCfi: "epubcfi(/6/8!/4/10:0)",
+    precision: "epub-cfi",
+    direction: "vertical-rl",
+    spreadMode: "single",
+    updatedAt: "2026-12-14T00:00:00.000Z",
+  };
+  assert.equal(
+    positionSignature(base),
+    positionSignature({
+      ...base,
+      direction: "horizontal-tb",
+      spreadMode: "paired",
+      updatedAt: "2026-12-14T01:00:00.000Z",
+    }),
+  );
+  assert.notEqual(
+    positionSignature(base),
+    positionSignature({ ...base, chapterId: "4", epubCfi: "epubcfi(/6/10!/4/2:0)" }),
+  );
+  assert.equal(positionSignature(null), "");
+  assert.equal(positionSignature(undefined), "");
+});
+
+test("createLifecycleSaveCoordinator.markSaved suppresses redundant writes until progress advances", async () => {
+  const writes: string[] = [];
+  const saves = createLifecycleSaveCoordinator(async (value: string) => {
+    writes.push(value);
+  });
+  saves.markSaved("chapter-5");
+  await saves.flush();
+  assert.deepEqual(writes, []);
+  saves.update("chapter-5");
+  await saves.flush();
+  assert.deepEqual(writes, []);
+  saves.update("chapter-6");
+  await saves.flush();
+  assert.deepEqual(writes, ["chapter-6"]);
+});
+
+test("createAutoSyncCoordinator serializes syncs, coalesces resume bursts, and queues pause/close follow-up", async () => {
+  let clock = 1000;
+  const calls: SyncTrigger[] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const coordinator = createAutoSyncCoordinator<string>({
+    cooldownMs: 2000,
+    now: () => clock,
+    run: async (trigger) => {
+      calls.push(trigger);
+      if (calls.length === 1) await firstGate;
+      return `ok:${trigger}`;
+    },
+  });
+
+  // Start open sync; concurrent resume joins in-flight, while pause & close coalesce into one higher-priority follow-up.
+  const openRun = coordinator.request("open");
+  const resumeJoin = coordinator.request("resume");
+  assert.equal(resumeJoin, openRun);
+
+  const pauseFollow = coordinator.request("pause");
+  const closeFollow = coordinator.request("close");
+  assert.equal(closeFollow, pauseFollow);
+
+  releaseFirst();
+  assert.equal(await openRun, "ok:open");
+  assert.equal(await closeFollow, "ok:close");
+  assert.deepEqual(calls, ["open", "close"]);
+
+  // Cooldown suppresses rapid resume/open-book right after success, but never suppresses pause or manual.
+  clock += 500;
+  assert.equal(await coordinator.request("resume"), undefined);
+  assert.equal(await coordinator.request("open-book"), undefined);
+  assert.deepEqual(calls, ["open", "close"]);
+
+  assert.equal(await coordinator.request("pause"), "ok:pause");
+  assert.deepEqual(calls, ["open", "close", "pause"]);
+
+  // After cooldown elapses, resume runs again.
+  clock += 2500;
+  assert.equal(await coordinator.request("resume"), "ok:resume");
+  assert.deepEqual(calls, ["open", "close", "pause", "resume"]);
+
+  // Resetting cooldown allows immediate open-book sync.
+  coordinator.resetCooldown();
+  assert.equal(await coordinator.request("open-book"), "ok:open-book");
+  assert.deepEqual(calls, ["open", "close", "pause", "resume", "open-book"]);
+});
+
+test("withTimeout resolves fast promises and flags slow ones cleanly", async () => {
+  const fast = await withTimeout(Promise.resolve("done"), 100);
+  assert.deepEqual(fast, { timedOut: false, value: "done" });
+
+  let finishSlow!: () => void;
+  const slow = new Promise<string>((resolve) => { finishSlow = () => resolve("late"); });
+  const raced = await withTimeout(slow, 10);
+  assert.deepEqual(raced, { timedOut: true });
+  finishSlow();
+  await slow;
+});
+
+test("LocalReaderEngine.applySyncedSource jumps EPUB/TXT/PDF without write-back and tracks interactionEpoch", async () => {
+  const writes: SourcePosition[] = [];
+  const box = { left: 0, right: 100, top: 0, bottom: 100, width: 100, height: 100 };
+  const char = { left: 5, right: 12, top: 5, bottom: 20, width: 7, height: 15 };
+  class TestElement {
+    dataset: Record<string, string> = {};
+    textContent = "";
+    children: TestElement[] = [];
+    style: Record<string, string> = {};
+    classList = { add: () => {}, remove: () => {}, contains: () => false, toggle: () => {} };
+    set innerHTML(text: string) {
+      const paragraph = new TestElement();
+      paragraph.textContent = text;
+      this.appendChild(paragraph);
+    }
+    appendChild(child: TestElement) { this.children.push(child); }
+    append(...children: TestElement[]) { this.children.push(...children); }
+    replaceChildren() { this.children.length = 0; }
+    closest() { return null; }
+    getBoundingClientRect() { return box; }
+    querySelectorAll() { return this.children.at(-1)?.children ?? []; }
+  }
+  const globals = {
+    window: {
+      innerWidth: 400,
+      getComputedStyle: () => ({ fontSize: "19px" }),
+      clearTimeout: () => {},
+      setTimeout: () => 0,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    document: {
+      fonts: { ready: Promise.resolve() },
+      createElement: () => new TestElement(),
+      createTreeWalker(el: TestElement) {
+        const nodes = [{ nodeType: 3, data: el.textContent }];
+        return { nextNode: () => nodes.shift() ?? null };
+      },
+      createRange: () => ({
+        selectNodeContents: () => {}, setStart: () => {}, setEnd: () => {},
+        getBoundingClientRect: () => char, getClientRects: () => [char],
+      }),
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+    Node: { TEXT_NODE: 3 },
+    requestAnimationFrame: (callback: () => void) => { callback(); return 0; },
+  };
+  const original = Object.getOwnPropertyDescriptors(globalThis);
+  const save = ipc.saveLocalPosition;
+  const load = ipc.loadEpubChapter;
+  try {
+    Object.assign(globalThis, globals);
+    ipc.saveLocalPosition = async (_, position) => { writes.push(position); return []; };
+    ipc.loadEpubChapter = async (_, index) => ({
+      spineIndex: index,
+      href: `${index}.xhtml`,
+      title: `Chapter ${index + 1}`,
+      html: ["Alpha", "Beta", "Gamma"][index] ?? "Z",
+      isImageOnly: false,
+      plainTextLen: 5,
+      charCount: 5,
+    });
+
+    const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
+      onSnapshot: () => {},
+      onWorksUpdated: () => {},
+      onSettingsUpdated: () => {},
+      isToolsDialogOpen: () => false,
+    });
+    const opened = {
+      format: "epub",
+      source: {
+        sourceId: "sync-epub",
+        editionId: "ed-1",
+        workId: "w-1",
+        providerId: "local-epub",
+        identityKey: "isbn:123",
+        title: "Sync Book",
+        author: "",
+        url: "sample://sync.epub",
+        directionPref: "vertical-rl",
+        position: {
+          chapterId: "0",
+          url: "sample://sync.epub",
+          paragraphIndex: 0,
+          charOffset: 0,
+          firstLineSnippet: "Alpha",
+          epubCfi: "epubcfi(/6/2!/4/1:0)",
+          precision: "epub-cfi",
+          direction: "vertical-rl",
+          spreadMode: "single",
+          updatedAt: "2026-12-14T00:00:00.000Z",
+        },
+      },
+      work: {},
+      epub: {
+        spine: [0, 1, 2].map((index) => ({ index, charCount: 5, isImageOnly: false, href: `${index}.xhtml`, title: `Chapter ${index + 1}` })),
+        toc: [],
+      },
+    } as unknown as LocalBookOpenResult;
+
+    const content = new TestElement();
+    Object.assign(engine, {
+      phase: "ready",
+      openResult: opened,
+      dom: { stageEl: { clientWidth: 400, clientHeight: 600 }, contentEl: content, viewportEl: new TestElement(), spineLineEl: new TestElement() },
+      applyReflowLayout: () => {},
+      scrollToPageIndex: () => {},
+    });
+
+    assert.equal(engine.getInteractionEpoch(), 0);
+    const jumped = await engine.applySyncedSource({
+      ...opened.source,
+      position: {
+        chapterId: "2",
+        url: "sample://sync.epub",
+        paragraphIndex: 0,
+        charOffset: 0,
+        firstLineSnippet: "Gamma",
+        epubCfi: "epubcfi(/6/6!/4/1:0)",
+        precision: "epub-cfi",
+        direction: "vertical-rl",
+        spreadMode: "paired",
+        updatedAt: "2026-12-14T02:00:00.000Z",
+      },
+    });
+    assert.equal(jumped, true);
+    assert.equal(engine["spineIndex"], 2);
+    assert.equal(writes.length, 0);
+
+    // Calling persistNow immediately after applySyncedSource must NOT trigger a redundant write-back.
+    await engine.persistNow();
+    assert.equal(writes.length, 0);
+
+    // Applying the exact same position again is a clean no-op.
+    const repeat = await engine.applySyncedSource({
+      ...opened.source,
+      position: {
+        chapterId: "2",
+        url: "sample://sync.epub",
+        paragraphIndex: 0,
+        charOffset: 0,
+        firstLineSnippet: "Gamma",
+        epubCfi: "epubcfi(/6/6!/4/1:0)",
+        precision: "epub-cfi",
+        direction: "vertical-rl",
+        spreadMode: "single",
+        updatedAt: "2026-12-14T03:00:00.000Z",
+      },
+    });
+    assert.equal(repeat, false);
+
+    // User navigation increments interactionEpoch and persists cleanly.
+    await engine.jumpToTocIndex(1);
+    assert.equal(engine.getInteractionEpoch(), 1);
+    await engine.persistNow();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0]?.chapterId, "1");
+
+    // PDF synced position jump updates pdfPage without calling saveLocalPosition.
+    const pdfEngine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
+      onSnapshot: () => {},
+      onWorksUpdated: () => {},
+      onSettingsUpdated: () => {},
+      isToolsDialogOpen: () => false,
+    });
+    const pdfOpened = {
+      format: "pdf",
+      source: {
+        ...opened.source,
+        sourceId: "sync-pdf",
+        providerId: "local-pdf",
+        url: "sample://sync.pdf",
+      },
+      work: {},
+      pdfPageCount: 20,
+    } as unknown as LocalBookOpenResult;
+    Object.assign(pdfEngine, {
+      phase: "ready",
+      openResult: pdfOpened,
+      pdfPage: 2,
+      pdfNumPages: 20,
+      renderPdfSpread: async () => {},
+    });
+    const pdfJumped = await pdfEngine.applySyncedSource({
+      ...pdfOpened.source,
+      position: {
+        chapterId: "11",
+        url: "sample://sync.pdf",
+        pageNumber: 11,
+        pageRatio: 0,
+        precision: "pdf-page",
+        direction: "vertical-rl",
+        spreadMode: "single",
+        updatedAt: "2026-12-14T04:00:00.000Z",
+      },
+    });
+    assert.equal(pdfJumped, true);
+    assert.equal(pdfEngine["pdfPage"], 11);
+    assert.equal(writes.length, 1);
+
+    engine.destroy();
+    pdfEngine.destroy();
+  } finally {
+    ipc.saveLocalPosition = save;
+    ipc.loadEpubChapter = load;
+    for (const key of Object.keys(globals) as (keyof typeof globals)[]) {
+      const descriptor = original[key];
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
   }
 });
