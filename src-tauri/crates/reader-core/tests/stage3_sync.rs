@@ -876,3 +876,349 @@ fn work_details_updates_sync_across_replicas() {
     assert_eq!(cleared.volume_number, None);
     assert_eq!(cleared.status, WorkStatus::Reading);
 }
+
+#[test]
+fn sidecar_thumbnails_sync_across_directory_and_webdav_without_touching_progress() {
+    use reader_core::sync::{
+        sync_thumbnails_with_adapter, DirectoryThumbnailSyncAdapter, ThumbnailSyncAdapter,
+        WebDavThumbnailSyncAdapter,
+    };
+
+    const PNG_A: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const PNG_B: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn run_pair(
+        progress_adapter: &dyn ProgressSyncAdapter,
+        thumb_adapter: &dyn ThumbnailSyncAdapter,
+    ) {
+        let tmp = tempdir().unwrap();
+        let dir_a = tmp.path().join("dev-a");
+        let dir_b = tmp.path().join("dev-b");
+        let mut a = ReaderStore::open(&dir_a.join("reader.db"), None).unwrap();
+        let mut b = ReaderStore::open(&dir_b.join("reader.db"), None).unwrap();
+        b.set_cover_url_prefix("cover://localhost");
+
+        import(&mut a, "src-thumb", 't', None);
+        let work_id = a.list_works().unwrap()[0].work_id.clone();
+        a.save_work_cover(&work_id, PNG_A).unwrap();
+        let sha_a = a.get_work(&work_id).unwrap().unwrap().cover_sha256.unwrap();
+
+        // Sync progress + thumbnails from Device A.
+        sync(&a, progress_adapter);
+        let first_a = sync_thumbnails_with_adapter(&a, progress_adapter.target_id(), thumb_adapter).unwrap();
+        assert_eq!(first_a.uploaded_blobs, 1);
+        assert_eq!(first_a.downloaded_blobs, 0);
+        assert!(first_a.index_updated);
+
+        // progress-v1.json stays clean and v0.4.0-compatible (no cover fields).
+        let raw_progress = String::from_utf8(
+            progress_adapter.read().unwrap().unwrap().snapshot.canonical_bytes().unwrap(),
+        )
+        .unwrap();
+        assert!(!raw_progress.contains("coverPath"));
+        assert!(!raw_progress.contains("coverDataUrl"));
+        assert!(!raw_progress.contains(&sha_a));
+
+        // Device B pulls progress + thumbnails and serves cached cover:// URL with zero pending changes.
+        sync(&b, progress_adapter);
+        let first_b = sync_thumbnails_with_adapter(&b, progress_adapter.target_id(), thumb_adapter).unwrap();
+        assert_eq!(first_b.uploaded_blobs, 0);
+        assert_eq!(first_b.downloaded_blobs, 1);
+        assert_eq!(first_b.cached_works, 1);
+        assert!(!first_b.index_updated);
+
+        let b_work = b.get_work(&work_id).unwrap().unwrap();
+        assert_eq!(b_work.cover_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(b_work.cover_url.as_deref(), Some(format!("cover://localhost/{sha_a}.png").as_str()));
+        assert_eq!(b_work.cover_data_url, None);
+        assert!(dir_b.join("covers").join(format!("{sha_a}.png")).is_file());
+        assert_eq!(get_sync_state(&b, progress_adapter.target_id()).unwrap().pending_changes_count, 0);
+
+        // Second sync is a complete no-op on both devices (content-addressed dedup).
+        let noop_a = sync_thumbnails_with_adapter(&a, progress_adapter.target_id(), thumb_adapter).unwrap();
+        assert_eq!((noop_a.uploaded_blobs, noop_a.downloaded_blobs, noop_a.index_updated), (0, 0, false));
+        let noop_b = sync_thumbnails_with_adapter(&b, progress_adapter.target_id(), thumb_adapter).unwrap();
+        assert_eq!((noop_b.uploaded_blobs, noop_b.downloaded_blobs, noop_b.index_updated), (0, 0, false));
+
+        // Updating cover on Device A propagates newer thumbnail to Device B and cleans up old local cover.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        a.save_work_cover(&work_id, PNG_B).unwrap();
+        let sha_b = a.get_work(&work_id).unwrap().unwrap().cover_sha256.unwrap();
+        assert_ne!(sha_a, sha_b);
+        let update_a = sync_thumbnails_with_adapter(&a, progress_adapter.target_id(), thumb_adapter).unwrap();
+        assert_eq!(update_a.uploaded_blobs, 1);
+        assert!(update_a.index_updated);
+
+        let update_b = sync_thumbnails_with_adapter(&b, progress_adapter.target_id(), thumb_adapter).unwrap();
+        assert_eq!(update_b.downloaded_blobs, 1);
+        assert_eq!(update_b.cached_works, 1);
+        let b_updated = b.get_work(&work_id).unwrap().unwrap();
+        assert_eq!(b_updated.cover_sha256.as_deref(), Some(sha_b.as_str()));
+        assert!(dir_b.join("covers").join(format!("{sha_b}.png")).is_file());
+        assert!(!dir_b.join("covers").join(format!("{sha_a}.png")).exists());
+    }
+
+    // 1. Directory backend
+    let dir_sync = tempdir().unwrap();
+    let dir_progress = DirectorySyncAdapter::new("dir:thumbs", dir_sync.path());
+    let dir_thumbs = DirectoryThumbnailSyncAdapter::new(dir_sync.path());
+    run_pair(&dir_progress, &dir_thumbs);
+    assert!(dir_sync.path().join("thumbnails").join("index-v1.json").is_file());
+
+    // 2. WebDAV backend
+    let server = DavServer::new();
+    let dav_progress = WebDavSyncAdapter::new("dav:thumbs", client(&server));
+    let dav_thumbs = WebDavThumbnailSyncAdapter::new(client(&server)).unwrap();
+    run_pair(&dav_progress, &dav_thumbs);
+    assert!(server.state.lock().unwrap().files.contains_key("/dav/.shuyu/thumbnails/index-v1.json"));
+}
+
+#[test]
+fn thumbnail_sync_verifies_blob_integrity_retries_cas_and_remaps_work_aliases() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use reader_core::sync::{
+        sync_thumbnails_with_adapter, DirectoryThumbnailSyncAdapter, ThumbnailIndexEntry,
+        ThumbnailIndexSnapshot, ThumbnailSyncAdapter,
+    };
+
+    const PNG_A: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    // 1. Tampered remote blob is rejected with IntegrityMismatch and never cached locally.
+    let tmp = tempdir().unwrap();
+    let dir_sync = tmp.path().join("sync");
+    let progress = DirectorySyncAdapter::new("dir:integrity", &dir_sync);
+    let thumbs = DirectoryThumbnailSyncAdapter::new(&dir_sync);
+    let mut a = ReaderStore::open(&tmp.path().join("a/reader.db"), None).unwrap();
+    let b = ReaderStore::open(&tmp.path().join("b/reader.db"), None).unwrap();
+    import(&mut a, "src-1", '1', None);
+    let work_id = a.list_works().unwrap()[0].work_id.clone();
+    a.save_work_cover(&work_id, PNG_A).unwrap();
+    let sha_a = a.get_work(&work_id).unwrap().unwrap().cover_sha256.unwrap();
+    sync(&a, &progress);
+    sync_thumbnails_with_adapter(&a, progress.target_id(), &thumbs).unwrap();
+    sync(&b, &progress);
+
+    // Corrupt the synced blob on disk while keeping byte length identical.
+    let blob_path = dir_sync.join("thumbnails").join(format!("{sha_a}.png"));
+    let mut corrupted = std::fs::read(&blob_path).unwrap();
+    corrupted[0] ^= 0xff;
+    std::fs::write(&blob_path, &corrupted).unwrap();
+    assert!(matches!(
+        sync_thumbnails_with_adapter(&b, progress.target_id(), &thumbs),
+        Err(CoreError::IntegrityMismatch)
+    ));
+    assert_eq!(b.get_work(&work_id).unwrap().unwrap().cover_sha256, None);
+    assert!(!tmp.path().join("b/covers").join(format!("{sha_a}.png")).exists());
+
+    // 2. Work alias reconciliation + CAS retry preserve both devices' thumbnails.
+    struct RacingThumbAdapter {
+        index: Mutex<Option<(SyncRevision, ThumbnailIndexSnapshot)>>,
+        blobs: Mutex<HashMap<String, Vec<u8>>>,
+        injected_race: Mutex<bool>,
+        concurrent_work_id: String,
+        concurrent_entry: ThumbnailIndexEntry,
+    }
+
+    impl ThumbnailSyncAdapter for RacingThumbAdapter {
+        fn read_index(&self) -> Result<Option<(SyncRevision, ThumbnailIndexSnapshot)>, CoreError> {
+            Ok(self.index.lock().unwrap().clone())
+        }
+
+        fn write_index(
+            &self,
+            expected: &ExpectedRevision,
+            snapshot: &ThumbnailIndexSnapshot,
+        ) -> Result<SyncRevision, CoreError> {
+            let mut injected = self.injected_race.lock().unwrap();
+            if !*injected {
+                *injected = true;
+                let mut concurrent = ThumbnailIndexSnapshot::default();
+                concurrent
+                    .works
+                    .insert(self.concurrent_work_id.clone(), self.concurrent_entry.clone());
+                *self.index.lock().unwrap() = Some(("\"r1\"".into(), concurrent));
+                return Err(CoreError::PreconditionFailed);
+            }
+            let mut guard = self.index.lock().unwrap();
+            match (expected, guard.as_ref()) {
+                (ExpectedRevision::Exact(exp), Some((cur, _))) if exp == cur => {}
+                _ => return Err(CoreError::PreconditionFailed),
+            }
+            *guard = Some(("\"r2\"".into(), snapshot.clone()));
+            Ok("\"r2\"".into())
+        }
+
+        fn read_blob(&self, sha256: &str, _mime: &str) -> Result<Option<Vec<u8>>, CoreError> {
+            Ok(self.blobs.lock().unwrap().get(sha256).cloned())
+        }
+
+        fn put_blob_if_missing(
+            &self,
+            sha256: &str,
+            _mime: &str,
+            bytes: &[u8],
+        ) -> Result<bool, CoreError> {
+            let mut blobs = self.blobs.lock().unwrap();
+            if blobs.contains_key(sha256) {
+                Ok(false)
+            } else {
+                blobs.insert(sha256.to_owned(), bytes.to_vec());
+                Ok(true)
+            }
+        }
+    }
+
+    let peer_bytes = b"fake-peer-thumb-bytes".to_vec();
+    let peer_sha = reader_core::local::sha256_bytes(&peer_bytes);
+    let mut initial_blobs = HashMap::new();
+    initial_blobs.insert(peer_sha.clone(), peer_bytes.clone());
+    let racing = RacingThumbAdapter {
+        index: Mutex::new(None),
+        blobs: Mutex::new(initial_blobs),
+        injected_race: Mutex::new(false),
+        concurrent_work_id: "peer-work-id".into(),
+        concurrent_entry: ThumbnailIndexEntry {
+            sha256: peer_sha.clone(),
+            mime: "image/png".into(),
+            byte_size: peer_bytes.len() as u64,
+            updated_at: "2026-12-14T00:00:00Z".into(),
+        },
+    };
+    let raced = sync_thumbnails_with_adapter(&a, "race-target", &racing).unwrap();
+    assert_eq!(raced.uploaded_blobs, 1);
+    assert!(raced.index_updated);
+    let final_index = racing.index.lock().unwrap().clone().unwrap().1;
+    assert_eq!(final_index.works.len(), 2);
+    assert!(final_index.works.contains_key(&work_id));
+    assert!(final_index.works.contains_key("peer-work-id"));
+
+    // 3. Work alias reconciliation remaps remote alias_id to canonical work_id and caches cover locally.
+    let alias_tmp = tempdir().unwrap();
+    let alias_sync = alias_tmp.path().join("sync");
+    let alias_progress = DirectorySyncAdapter::new("dir:alias", &alias_sync);
+    let alias_thumbs = DirectoryThumbnailSyncAdapter::new(&alias_sync);
+    let mut left = ReaderStore::open(&alias_tmp.path().join("left/reader.db"), None).unwrap();
+    let mut right = ReaderStore::open(&alias_tmp.path().join("right/reader.db"), None).unwrap();
+    import_edition(&mut left, "left-src", 'z', None, "isbn:9789864770014", "zh-TW");
+    import_edition(&mut right, "right-src", 'z', None, "isbn:9789864770014", "zh-TW");
+    let left_work_id = left.list_works().unwrap()[0].work_id.clone();
+    let right_work_id = right.list_works().unwrap()[0].work_id.clone();
+    assert_ne!(left_work_id, right_work_id);
+    left.save_work_cover(&left_work_id, PNG_A).unwrap();
+    // Publish left's thumbnail BEFORE progress reconciliation, then sync right first so right's work_id becomes canonical.
+    sync_thumbnails_with_adapter(&left, alias_progress.target_id(), &alias_thumbs).unwrap();
+    sync(&right, &alias_progress);
+    sync(&left, &alias_progress);
+    sync_thumbnails_with_adapter(&left, alias_progress.target_id(), &alias_thumbs).unwrap();
+    sync_thumbnails_with_adapter(&right, alias_progress.target_id(), &alias_thumbs).unwrap();
+    let right_work = right.get_work(&right_work_id).unwrap().unwrap();
+    assert_eq!(right_work.cover_data_url.as_deref(), Some(PNG_A));
+}
+
+#[test]
+fn synced_work_without_thumbnail_backfills_on_materialization_and_open_then_syncs_back() {
+    use reader_core::sync::{
+        sync_thumbnails_with_adapter, DirectoryThumbnailSyncAdapter,
+    };
+
+    const PNG_A: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const PNG_B: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    let tmp = tempdir().unwrap();
+    let dir_sync = tmp.path().join("sync");
+    let progress = DirectorySyncAdapter::new("dir:backfill", &dir_sync);
+    let thumbs = DirectoryThumbnailSyncAdapter::new(&dir_sync);
+
+    let mut a = ReaderStore::open(&tmp.path().join("a/reader.db"), None).unwrap();
+    let mut b = ReaderStore::open(&tmp.path().join("b/reader.db"), None).unwrap();
+    b.set_cover_url_prefix("cover://localhost");
+
+    // Device A has old progress with NO thumbnail synced to Device B.
+    let hash = "f".repeat(64);
+    a.upsert_source_and_position(UpsertSourceInput {
+        source_id: Some("src-old".into()), target_work_id: None, relation: None,
+        provider_id: "local-epub".into(), identity_key: "isbn:9789864770014".into(),
+        title: "Old Progress Book".into(), author: "Author".into(),
+        url: "/old-device/book.epub".into(), language: Some("zh-TW".into()),
+        file_hash: Some(hash.clone()), file_size: Some(123), edition_label: None,
+        detected_direction: None, direction_pref: None, position: None,
+        series_name: None, volume_number: None, cover_data_url: None,
+    }).unwrap();
+    let work_id = a.list_works().unwrap()[0].work_id.clone();
+
+    sync(&a, &progress);
+    sync(&b, &progress);
+
+    // Device B receives the synced non-placeholder source (metadata_placeholder=false, content_missing=true) with no cover.
+    let b_source = b.get_source("src-old").unwrap().unwrap();
+    assert!(b_source.content_missing);
+    assert!(!b_source.metadata_placeholder);
+    assert_eq!(b.get_work(&work_id).unwrap().unwrap().cover_sha256, None);
+
+    // Device B downloads the book from WebDAV / relinks it (enrich=false) -> missing cover is backfilled!
+    let make_inspection = |cover: &str| reader_core::LocalFileInspection {
+        format: reader_core::LocalFormat::Epub,
+        provider_id: "local-epub".into(),
+        file_path: "/device-b/cache/book.epub".into(),
+        file_name: "book.epub".into(),
+        file_hash: hash.clone(),
+        file_size: 123,
+        title: Some("Old Progress Book".into()),
+        author: Some("Author".into()),
+        language: Some("zh-TW".into()),
+        series_name: None,
+        volume_number: None,
+        cover_data_url: Some(cover.into()),
+        edition_label: None,
+        identity_key: Some("isbn:9789864770014".into()),
+        identifier_quality: reader_core::IdentifierQuality::Isbn,
+        raw_identifiers: Vec::new(),
+        detected_direction: None,
+        metadata_incomplete: false,
+        encoding: Some("UTF-8".into()),
+        page_count: None,
+        chapter_count: Some(1),
+        total_chars: None,
+    };
+
+    let materialized = b.materialize_dav_source_with_enrichment(
+        "src-old", &make_inspection(PNG_A), None, Some(&b_source), false,
+    ).unwrap().unwrap();
+    assert!(!materialized.content_missing);
+
+    let b_work = b.get_work(&work_id).unwrap().unwrap();
+    let sha_a = b_work.cover_sha256.clone().expect("backfilled cover_sha256");
+    assert_eq!(b_work.cover_url.as_deref(), Some(format!("cover://localhost/{sha_a}.png").as_str()));
+    assert_eq!(b_work.cover_data_url, None);
+
+    // A subsequent non-enrich materialization or open backfill MUST NOT overwrite an existing usable cover.
+    let b_source_after = b.get_source("src-old").unwrap().unwrap();
+    b.materialize_dav_source_with_enrichment(
+        "src-old", &make_inspection(PNG_B), None, Some(&b_source_after), false,
+    ).unwrap().unwrap();
+    assert_eq!(b.get_work(&work_id).unwrap().unwrap().cover_sha256.as_deref(), Some(sha_a.as_str()));
+    assert!(!b.backfill_work_cover_bytes(&work_id, b"other-bytes", "image/png").unwrap());
+
+    // Next thumbnail sync propagates the backfilled cover from Device B back to Device A!
+    let up_b = sync_thumbnails_with_adapter(&b, progress.target_id(), &thumbs).unwrap();
+    assert_eq!(up_b.uploaded_blobs, 1);
+    assert!(up_b.index_updated);
+
+    let down_a = sync_thumbnails_with_adapter(&a, progress.target_id(), &thumbs).unwrap();
+    assert_eq!(down_a.downloaded_blobs, 1);
+    assert_eq!(down_a.cached_works, 1);
+    assert_eq!(a.get_work(&work_id).unwrap().unwrap().cover_data_url.as_deref(), Some(PNG_A));
+
+    // Also verify open-time backfill works when a work's cover file was missing on disk.
+    let covers_file = tmp.path().join("b/covers").join(format!("{sha_a}.png"));
+    std::fs::remove_file(&covers_file).unwrap();
+    assert!(!b.work_has_usable_cover(&work_id).unwrap());
+    let png_b_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        PNG_B.strip_prefix("data:image/png;base64,").unwrap(),
+    ).unwrap();
+    assert!(b.backfill_work_cover_bytes(&work_id, &png_b_bytes, "image/png").unwrap());
+    assert!(b.work_has_usable_cover(&work_id).unwrap());
+    assert_ne!(b.get_work(&work_id).unwrap().unwrap().cover_sha256.as_deref(), Some(sha_a.as_str()));
+}

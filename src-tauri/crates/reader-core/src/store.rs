@@ -120,6 +120,56 @@ pub(crate) fn now_utc_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+pub const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn cover_extension_for_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+pub fn cover_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn parse_cover_filename(filename: &str) -> Option<(&str, &str, &'static str)> {
+    if filename.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let (sha256, ext) = filename.split_once('.')?;
+    if ext.contains('.') || !is_valid_sha256_hex(sha256) {
+        return None;
+    }
+    let mime = match ext {
+        "jpg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return None,
+    };
+    Some((sha256, ext, mime))
+}
+
+pub(crate) struct StoredCover {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) mime: &'static str,
+}
+
 pub(crate) struct TempCover(pub(crate) Option<PathBuf>);
 
 impl Drop for TempCover {
@@ -133,6 +183,7 @@ impl Drop for TempCover {
 pub struct ReaderStore {
     pub(crate) conn: Connection,
     data_dir: Option<PathBuf>,
+    cover_url_prefix: Option<String>,
 }
 
 impl ReaderStore {
@@ -153,6 +204,9 @@ impl ReaderStore {
         ensure_column(&conn, "works", "series_name", "TEXT")?;
         ensure_column(&conn, "works", "volume_number", "TEXT")?;
         ensure_column(&conn, "works", "cover_path", "TEXT")?;
+        ensure_column(&conn, "works", "cover_sha256", "TEXT")?;
+        ensure_column(&conn, "works", "cover_mime", "TEXT")?;
+        ensure_column(&conn, "works", "cover_updated_at", "TEXT")?;
         stage3::migrate(&mut conn)?;
         let tx = conn.transaction()?;
         tx.execute_batch(
@@ -171,7 +225,7 @@ impl ReaderStore {
         let data_dir = (db_path != Path::new(":memory:"))
             .then(|| db_path.parent().map(Path::to_path_buf))
             .flatten();
-        let store = Self { conn, data_dir };
+        let store = Self { conn, data_dir, cover_url_prefix: None };
         if let Some(dir) = seed_profiles_dir {
             store.seed_profiles_from_dir(dir)?;
         }
@@ -183,7 +237,17 @@ impl ReaderStore {
         let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { conn, data_dir: db_path.parent().map(Path::to_path_buf) })
+        Ok(Self { conn, data_dir: db_path.parent().map(Path::to_path_buf), cover_url_prefix: None })
+    }
+
+    pub fn set_cover_url_prefix(&mut self, prefix: impl Into<String>) {
+        let trimmed = prefix.into();
+        let trimmed = trimmed.trim_end_matches('/').to_owned();
+        self.cover_url_prefix = (!trimmed.is_empty()).then_some(trimmed);
+    }
+
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     fn seed_profiles_from_dir(&self, dir: &Path) -> Result<(), CoreError> {
@@ -294,7 +358,7 @@ impl ReaderStore {
         if !exists {
             return Err(CoreError::NotFound(format!("work '{work_id}'")));
         }
-        let mut temp_cover = TempCover(Some(self.write_cover(work_id, cover_data_url)?));
+        let (stored, mut temp_cover) = self.write_cover(work_id, cover_data_url)?;
         let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let old_cover_path: Option<String> = tx
             .query_row(
@@ -304,11 +368,16 @@ impl ReaderStore {
             )
             .optional()?
             .flatten();
+        let now = now_utc_iso();
         let changed = tx.execute(
-            "UPDATE works SET cover_path = ?1, updated_at = ?2 WHERE work_id = ?3",
+            "UPDATE works
+             SET cover_path = ?1, cover_sha256 = ?2, cover_mime = ?3, cover_updated_at = ?4, updated_at = ?4
+             WHERE work_id = ?5",
             params![
-                temp_cover.0.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                now_utc_iso(),
+                stored.path.to_string_lossy().into_owned(),
+                stored.sha256,
+                stored.mime,
+                now,
                 work_id
             ],
         )?;
@@ -321,7 +390,141 @@ impl ReaderStore {
         self.list_works()
     }
 
-    fn cleanup_unused_cover(&self, old_path: Option<&str>) {
+    pub fn work_has_usable_cover(&self, work_id: &str) -> Result<bool, CoreError> {
+        let cover_path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT cover_path FROM works WHERE work_id = ?1",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(cover_path
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .is_some_and(|value| Path::new(value).is_file()))
+    }
+
+    pub fn backfill_work_cover_bytes(
+        &self,
+        work_id: &str,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<bool, CoreError> {
+        if self.work_has_usable_cover(work_id)? {
+            return Ok(false);
+        }
+        let (stored, mut temp_cover) = self.write_cover_bytes(bytes, mime)?;
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let existing_cover: Option<Option<String>> = tx
+            .query_row(
+                "SELECT cover_path FROM works WHERE work_id = ?1",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(old_cover_path) = existing_cover else {
+            return Ok(false);
+        };
+        if old_cover_path
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .is_some_and(|value| Path::new(value).is_file())
+        {
+            return Ok(false);
+        }
+        let now = now_utc_iso();
+        let changed = tx.execute(
+            "UPDATE works
+             SET cover_path = ?1, cover_sha256 = ?2, cover_mime = ?3, cover_updated_at = ?4
+             WHERE work_id = ?5",
+            params![
+                stored.path.to_string_lossy().into_owned(),
+                stored.sha256,
+                stored.mime,
+                now,
+                work_id,
+            ],
+        )?;
+        tx.commit()?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        temp_cover.0.take();
+        self.cleanup_unused_cover(old_cover_path.as_deref());
+        Ok(true)
+    }
+
+    pub(crate) fn backfill_work_cover_data_url(
+        &self,
+        work_id: &str,
+        data_url: &str,
+    ) -> Result<bool, CoreError> {
+        if self.work_has_usable_cover(work_id)? {
+            return Ok(false);
+        }
+        let (mime_type, encoded) = data_url
+            .strip_prefix("data:")
+            .and_then(|value| value.split_once(";base64,"))
+            .ok_or_else(|| CoreError::LocalParse {
+                format: "cover",
+                detail: "Invalid cover data URL".into(),
+            })?;
+        let bytes = BASE64_STANDARD.decode(encoded).map_err(|error| CoreError::LocalParse {
+            format: "cover",
+            detail: error.to_string(),
+        })?;
+        self.backfill_work_cover_bytes(work_id, &bytes, mime_type)
+    }
+
+    pub(crate) fn apply_synced_cover(
+        &self,
+        work_id: &str,
+        bytes: &[u8],
+        mime: &str,
+        cover_updated_at: &str,
+    ) -> Result<bool, CoreError> {
+        let exists = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM works WHERE work_id = ?1)",
+            [work_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let (stored, mut temp_cover) = self.write_cover_bytes(bytes, mime)?;
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let old_cover_path: Option<String> = tx
+            .query_row(
+                "SELECT cover_path FROM works WHERE work_id = ?1",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let changed = tx.execute(
+            "UPDATE works
+             SET cover_path = ?1, cover_sha256 = ?2, cover_mime = ?3, cover_updated_at = ?4
+             WHERE work_id = ?5",
+            params![
+                stored.path.to_string_lossy().into_owned(),
+                stored.sha256,
+                stored.mime,
+                cover_updated_at,
+                work_id,
+            ],
+        )?;
+        tx.commit()?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        temp_cover.0.take();
+        self.cleanup_unused_cover(old_cover_path.as_deref());
+        Ok(true)
+    }
+
+    pub(crate) fn cleanup_unused_cover(&self, old_path: Option<&str>) {
         let Some(old) = old_path.filter(|value| !value.trim().is_empty()) else {
             return;
         };
@@ -345,7 +548,88 @@ impl ReaderStore {
         }
     }
 
-    fn write_cover(&self, work_id: &str, data_url: &str) -> Result<PathBuf, CoreError> {
+    pub(crate) fn write_cover_bytes(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<(StoredCover, TempCover), CoreError> {
+        let extension = cover_extension_for_mime(mime_type).ok_or_else(|| {
+            CoreError::UnsupportedFormat {
+                path: "cover".into(),
+                detail: format!("Unsupported cover type '{mime_type}'"),
+            }
+        })?;
+        let canonical_mime = cover_mime_for_extension(extension).expect("extension maps to mime");
+        if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+            return Err(CoreError::LocalParse {
+                format: "cover",
+                detail: format!("Cover size {} outside allowed range", bytes.len()),
+            });
+        }
+        let directory = self
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| CoreError::LocalParse {
+                format: "cover",
+                detail: "Cover storage unavailable for in-memory database".into(),
+            })?
+            .join("covers");
+        fs::create_dir_all(&directory)?;
+        let sha256 = crate::local::sha256_bytes(bytes);
+        let path = directory.join(format!("{sha256}.{extension}"));
+        if path.is_file()
+            && crate::local::sha256_file(&path)
+                .is_ok_and(|(existing_hash, existing_len)| existing_hash == sha256 && existing_len == bytes.len() as u64)
+        {
+            return Ok((
+                StoredCover {
+                    path,
+                    sha256,
+                    mime: canonical_mime,
+                },
+                TempCover(None),
+            ));
+        }
+        let part = directory.join(format!(".{sha256}-{}.part", Uuid::new_v4()));
+        if let Err(err) = fs::write(&part, bytes) {
+            let _ = fs::remove_file(&part);
+            return Err(err.into());
+        }
+        match fs::rename(&part, &path) {
+            Ok(()) => Ok((
+                StoredCover {
+                    path: path.clone(),
+                    sha256,
+                    mime: canonical_mime,
+                },
+                TempCover(Some(path)),
+            )),
+            Err(err) => {
+                let _ = fs::remove_file(&part);
+                if path.is_file()
+                    && crate::local::sha256_file(&path)
+                        .is_ok_and(|(existing_hash, existing_len)| existing_hash == sha256 && existing_len == bytes.len() as u64)
+                {
+                    Ok((
+                        StoredCover {
+                            path,
+                            sha256,
+                            mime: canonical_mime,
+                        },
+                        TempCover(None),
+                    ))
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_cover(
+        &self,
+        _work_id: &str,
+        data_url: &str,
+    ) -> Result<(StoredCover, TempCover), CoreError> {
         let (mime_type, encoded) = data_url
             .strip_prefix("data:")
             .and_then(|value| value.split_once(";base64,"))
@@ -353,31 +637,11 @@ impl ReaderStore {
                 format: "cover",
                 detail: "Invalid cover data URL".into(),
             })?;
-        let bytes = BASE64_STANDARD.decode(encoded)
-            .map_err(|error| CoreError::LocalParse {
-                format: "cover",
-                detail: error.to_string(),
-            })?;
-        let extension = match mime_type {
-            "image/jpeg" => "jpg",
-            "image/png" => "png",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
-            _ => return Err(CoreError::UnsupportedFormat {
-                path: "cover".into(),
-                detail: format!("Unsupported cover type '{mime_type}'"),
-            }),
-        };
-        let directory = self.data_dir.as_ref()
-            .ok_or_else(|| CoreError::LocalParse {
-                format: "cover",
-                detail: "Cover storage unavailable for in-memory database".into(),
-            })?
-            .join("covers");
-        fs::create_dir_all(&directory)?;
-        let path = directory.join(format!("{}-{}.{}", &crate::local::sha256_bytes(work_id.as_bytes())[..16], uuid::Uuid::new_v4(), extension));
-        fs::write(&path, bytes)?;
-        Ok(path)
+        let bytes = BASE64_STANDARD.decode(encoded).map_err(|error| CoreError::LocalParse {
+            format: "cover",
+            detail: error.to_string(),
+        })?;
+        self.write_cover_bytes(&bytes, mime_type)
     }
 
     pub fn list_profiles(&self) -> Result<Vec<SiteProfileSummary>, CoreError> {
@@ -1107,7 +1371,7 @@ impl ReaderStore {
 
         let mut work_stmt = self.conn.prepare(
             "SELECT work_id, title, author, status, last_read_source_id, last_read_at,
-                    series_name, volume_number, cover_path
+                    series_name, volume_number, cover_path, cover_sha256, cover_mime
              FROM works
              ORDER BY COALESCE(last_read_at, updated_at) DESC, created_at ASC, work_id ASC",
         )?;
@@ -1122,26 +1386,51 @@ impl ReaderStore {
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })?;
 
         let mut works = Vec::new();
         for row in work_rows {
-            let (work_id, title, author, status_str, last_read_source_id, last_read_at, series_name, volume_number, cover_path) = row?;
+            let (
+                work_id,
+                title,
+                author,
+                status_str,
+                last_read_source_id,
+                last_read_at,
+                series_name,
+                volume_number,
+                cover_path,
+                cover_sha256,
+                cover_mime,
+            ) = row?;
             let editions = editions_by_work.remove(&work_id).unwrap_or_default();
-            let cover_data_url = cover_path
-                .as_deref()
-                .and_then(|path| {
+            let cover_url = self.cover_url_prefix.as_deref().and_then(|prefix| {
+                let sha = cover_sha256.as_deref().filter(|value| is_valid_sha256_hex(value))?;
+                let ext = cover_mime.as_deref().and_then(cover_extension_for_mime)?;
+                let path = cover_path.as_deref()?;
+                let expected = self.data_dir.as_ref()?.join("covers").join(format!("{sha}.{ext}"));
+                if Path::new(path) == expected.as_path() && expected.is_file() {
+                    Some(format!("{prefix}/{sha}.{ext}"))
+                } else {
+                    None
+                }
+            });
+            let cover_data_url = if cover_url.is_some() {
+                None
+            } else {
+                cover_path.as_deref().and_then(|path| {
                     let bytes = fs::read(path).ok()?;
-                    let mime = match Path::new(path).extension()?.to_str()? {
-                        "jpg" | "jpeg" => "image/jpeg",
-                        "png" => "image/png",
-                        "webp" => "image/webp",
-                        "gif" => "image/gif",
-                        _ => return None,
-                    };
+                    let mime = Path::new(path)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .and_then(cover_mime_for_extension)?;
                     Some(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)))
-                });
+                })
+            };
+            let cover_sha256 = cover_sha256.filter(|value| is_valid_sha256_hex(value));
             works.push(WorkSummary {
                 work_id,
                 title,
@@ -1153,6 +1442,8 @@ impl ReaderStore {
                 series_name,
                 volume_number,
                 cover_data_url,
+                cover_url,
+                cover_sha256,
             });
         }
         Ok(works)
@@ -1492,7 +1783,7 @@ impl ReaderStore {
                 .map(|(bytes, mime)| format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)))
         });
         if let Some(cover_data_url) = cover_data_url {
-            let mut temp_cover = TempCover(Some(self.write_cover(&final_work_id, &cover_data_url)?));
+            let (stored, mut temp_cover) = self.write_cover(&final_work_id, &cover_data_url)?;
             let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
             let old_cover_path: Option<String> = tx
                 .query_row(
@@ -1502,10 +1793,14 @@ impl ReaderStore {
                 )
                 .optional()?
                 .flatten();
+            let cover_ts = now_utc_iso();
             tx.execute(
-                "UPDATE works SET cover_path = ?1 WHERE work_id = ?2",
+                "UPDATE works SET cover_path = ?1, cover_sha256 = ?2, cover_mime = ?3, cover_updated_at = ?4 WHERE work_id = ?5",
                 params![
-                    temp_cover.0.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    stored.path.to_string_lossy().into_owned(),
+                    stored.sha256,
+                    stored.mime,
+                    cover_ts,
                     final_work_id
                 ],
             )?;
@@ -1699,18 +1994,21 @@ impl ReaderStore {
         // Perform cover file I/O BEFORE committing DB state so an I/O failure leaves
         // content_missing and metadata_placeholder untouched for a clean retry.
         // Unsupported cover MIME types (e.g. image/svg+xml) are skipped cleanly.
-        let mut temp_cover = TempCover(if enrich {
+        // Also backfill missing covers on non-placeholder works (e.g. synced old progress
+        // that had no thumbnail before this device downloaded or relinked the book).
+        let needs_cover_backfill = !enrich && !self.work_has_usable_cover(&source_before.work_id)?;
+        let (stored_cover, mut temp_cover) = if enrich || needs_cover_backfill {
             match inspection.cover_data_url.as_deref() {
                 Some(cover) => match self.write_cover(&source_before.work_id, cover) {
-                    Ok(path) => Some(path),
-                    Err(CoreError::UnsupportedFormat { .. }) => None,
+                    Ok((stored, guard)) => (Some(stored), guard),
+                    Err(CoreError::UnsupportedFormat { .. }) => (None, TempCover(None)),
                     Err(err) => return Err(err),
                 },
-                None => None,
+                None => (None, TempCover(None)),
             }
         } else {
-            None
-        });
+            (None, TempCover(None))
+        };
         let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let current_source = self.get_source(source_id)?;
         if let Some(expected) = expected_source {
@@ -1726,15 +2024,15 @@ impl ReaderStore {
             let effective_account = binding
                 .map(|(account, _)| account)
                 .or(current_source.dav_account_id.as_deref());
-            let existing: Option<(String, bool, Option<String>, String)> = tx.query_row(
-                "SELECT source_id, content_missing, dav_account_id, url FROM sources
+            let existing: Option<(String, String, bool, Option<String>, String)> = tx.query_row(
+                "SELECT source_id, work_id, content_missing, dav_account_id, url FROM sources
                  WHERE file_hash=?1 AND source_id<>?2
                    AND (?3 IS NULL OR dav_account_id IS NULL OR dav_account_id=?3)
                  ORDER BY content_missing ASC, created_at ASC, source_id ASC LIMIT 1",
                 params![inspection.file_hash, source_id, effective_account],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional()?;
-            if let Some((existing_id, existing_missing, existing_dav_account, existing_url)) = existing {
+            if let Some((existing_id, existing_work_id, existing_missing, existing_dav_account, existing_url)) = existing {
                 let has_position: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM source_positions WHERE source_id=?1)", [source_id], |row| row.get(0))?;
                 if !has_position {
                     let existing_path = Path::new(&existing_url);
@@ -1803,6 +2101,27 @@ impl ReaderStore {
                             ],
                         )?;
                     }
+                    let existing_work_cover: Option<String> = tx
+                        .query_row(
+                            "SELECT cover_path FROM works WHERE work_id = ?1",
+                            [&existing_work_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    let backfill_existing_cover = stored_cover.is_some()
+                        && existing_work_cover
+                            .as_deref()
+                            .filter(|value| !value.trim().is_empty())
+                            .is_none_or(|value| !Path::new(value).is_file());
+                    if backfill_existing_cover {
+                        if let Some(stored) = stored_cover.as_ref() {
+                            tx.execute(
+                                "UPDATE works SET cover_path=?1, cover_sha256=?2, cover_mime=?3, cover_updated_at=?4 WHERE work_id=?5",
+                                params![stored.path.to_string_lossy(), stored.sha256, stored.mime, now, existing_work_id],
+                            )?;
+                        }
+                    }
                     let deleted_work_cover: Option<String> = tx
                         .query_row(
                             "SELECT cover_path FROM works WHERE work_id = ?1",
@@ -1815,12 +2134,16 @@ impl ReaderStore {
                     tx.execute("INSERT OR REPLACE INTO deleted_entities VALUES ('source',?1,?2)", params![source_id, now])?;
                     cleanup_work_and_edition_tx(&tx, &current_source.work_id, &current_source.edition_id, &now)?;
                     tx.commit()?;
+                    if backfill_existing_cover {
+                        temp_cover.0.take();
+                        self.cleanup_unused_cover(existing_work_cover.as_deref());
+                    }
                     self.cleanup_unused_cover(deleted_work_cover.as_deref());
                     return self.get_source(&existing_id);
                 }
             }
         }
-        let old_cover_path: Option<String> = if enrich && temp_cover.0.is_some() {
+        let current_cover_path: Option<String> = if stored_cover.is_some() {
             tx.query_row(
                 "SELECT cover_path FROM works WHERE work_id = ?1",
                 [&current_source.work_id],
@@ -1831,6 +2154,13 @@ impl ReaderStore {
         } else {
             None
         };
+        let should_apply_cover = stored_cover.is_some()
+            && (enrich
+                || current_cover_path
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .is_none_or(|value| !Path::new(value).is_file()));
+        let old_cover_path = if should_apply_cover { current_cover_path } else { None };
         if let Some((account, href)) = binding {
             let normalized = href.trim_start_matches('/');
             let reading_known_alias = current_source.dav_account_id.is_some()
@@ -1891,9 +2221,6 @@ impl ReaderStore {
                  author=CASE WHEN trim(author)='' THEN ?3 ELSE author END, updated_at=?4 WHERE work_id=?5",
                 params![current_source.title, title, author, now, current_source.work_id],
             )?;
-            if let Some(path) = temp_cover.0.as_ref() {
-                tx.execute("UPDATE works SET cover_path=?1 WHERE work_id=?2", params![path.to_string_lossy(), current_source.work_id])?;
-            }
             if let Some(name) = inspection.series_name.as_deref().filter(|value| !value.trim().is_empty()) {
                 tx.execute("UPDATE works SET series_name=?1 WHERE work_id=?2 AND (series_name IS NULL OR trim(series_name)='')", params![name, current_source.work_id])?;
             }
@@ -1901,10 +2228,20 @@ impl ReaderStore {
                 tx.execute("UPDATE works SET volume_number=?1 WHERE work_id=?2 AND (volume_number IS NULL OR trim(volume_number)='')", params![volume, current_source.work_id])?;
             }
         }
+        if should_apply_cover {
+            if let Some(stored) = stored_cover.as_ref() {
+                tx.execute(
+                    "UPDATE works SET cover_path=?1, cover_sha256=?2, cover_mime=?3, cover_updated_at=?4 WHERE work_id=?5",
+                    params![stored.path.to_string_lossy(), stored.sha256, stored.mime, now, current_source.work_id],
+                )?;
+            }
+        }
         let updated = self.get_source(source_id)?;
         tx.commit()?;
-        temp_cover.0.take();
-        self.cleanup_unused_cover(old_cover_path.as_deref());
+        if should_apply_cover {
+            temp_cover.0.take();
+            self.cleanup_unused_cover(old_cover_path.as_deref());
+        }
         Ok(updated)
     }
 

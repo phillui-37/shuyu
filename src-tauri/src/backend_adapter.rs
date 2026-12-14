@@ -59,6 +59,17 @@ pub fn epub_asset_url_prefix(source_id: &str, cache_tag: &str) -> String {
     }
 }
 
+pub fn cover_asset_url_prefix() -> String {
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    {
+        "http://cover.localhost".to_string()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    {
+        "cover://localhost".to_string()
+    }
+}
+
 #[derive(Default)]
 pub struct EpubRuntimeCache {
     pub entries: HashMap<String, CachedEpubEntry>,
@@ -104,8 +115,9 @@ pub struct BackendAdapter {
 
 impl BackendAdapter {
     pub fn new(
-        store: ReaderStore, data_dir: PathBuf, db_path: PathBuf, book_cache: BookCache, portable: bool,
+        mut store: ReaderStore, data_dir: PathBuf, db_path: PathBuf, book_cache: BookCache, portable: bool,
     ) -> Self {
+        store.set_cover_url_prefix(cover_asset_url_prefix());
         Self {
             store: Mutex::new(store),
             data_dir,
@@ -911,6 +923,13 @@ fn open_local_book_inner(
             let manifest = local::load_epub_manifest(path).map_err(|e| e.to_string())?;
             detected_direction = manifest.detected_direction;
             epub = Some(manifest);
+            if !store.work_has_usable_cover(&source.work_id).unwrap_or(true) {
+                if let Some((bytes, mime)) = local::extract_epub_cover(path) {
+                    if bytes.len() <= reader_core::MAX_COVER_BYTES {
+                        let _ = store.backfill_work_cover_bytes(&source.work_id, &bytes, &mime);
+                    }
+                }
+            }
         }
         LocalFormat::Txt => {
             let doc = local::load_txt_document(path).map_err(|e| e.to_string())?;

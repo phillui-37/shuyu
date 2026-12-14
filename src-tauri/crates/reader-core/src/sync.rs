@@ -14,6 +14,7 @@ pub mod manual_checks;
 mod merge;
 mod projection;
 pub mod directory;
+pub mod thumbnails;
 pub mod webdav;
 
 pub use coordinator::{get_sync_state, resolve_sync_conflict, sync_with_adapter};
@@ -25,6 +26,12 @@ pub use manual_checks::{
     MANUAL_CHECKS_SUBDIR,
 };
 pub use merge::merge_snapshots;
+pub use thumbnails::{
+    merge_thumbnail_indices, sync_thumbnails_with_adapter, thumbnails_webdav_blob_href,
+    thumbnails_webdav_dir_href, thumbnails_webdav_index_href, DirectoryThumbnailSyncAdapter,
+    ThumbnailIndexEntry, ThumbnailIndexSnapshot, ThumbnailSyncAdapter, ThumbnailSyncOutcome,
+    WebDavThumbnailSyncAdapter, THUMBNAILS_INDEX_FILENAME, THUMBNAILS_SUBDIR,
+};
 pub use webdav::WebDavSyncAdapter;
 
 pub type SyncRevision = String;

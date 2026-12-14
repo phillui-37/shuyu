@@ -488,16 +488,16 @@ impl ReaderStore {
         )?;
         if exists { return Ok(false); }
         if let Some((path, hash)) = cached {
-            let collision: Option<(String, bool, Option<String>, String)> = tx.query_row(
-                "SELECT source_id, content_missing, dav_account_id, url FROM sources
+            let collision: Option<(String, String, bool, Option<String>, String)> = tx.query_row(
+                "SELECT source_id, work_id, content_missing, dav_account_id, url FROM sources
                  WHERE file_hash=?1 AND provider_id=?2 AND (dav_account_id=?3 OR dav_account_id IS NULL)
                  ORDER BY content_missing ASC,
                           CASE WHEN dav_account_id=?3 THEN 0 ELSE 1 END,
                           created_at ASC, source_id ASC LIMIT 1",
                 params![hash, provider, account_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional()?;
-            if let Some((existing_id, existing_missing, existing_dav_account, existing_url)) = collision {
+            if let Some((existing_id, existing_work_id, existing_missing, existing_dav_account, existing_url)) = collision {
                 let still_cached: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM book_cache WHERE account_id=?1 AND href=?2 AND sha256=?3 AND stale=0)",
                     params![account_id, href, hash],
@@ -537,25 +537,39 @@ impl ReaderStore {
                     )?;
                 }
                 tx.commit()?;
+                if let Some(cover) = inspected.as_ref().and_then(|info| info.cover_data_url.as_deref()) {
+                    let _ = self.backfill_work_cover_data_url(&existing_work_id, cover);
+                }
                 return Ok(false);
             }
         }
         let work_id = uuid::Uuid::new_v4().to_string();
-        let mut temp_cover = TempCover(match inspected.as_ref().and_then(|info| info.cover_data_url.as_deref()) {
+        let (stored_cover, mut temp_cover) = match inspected.as_ref().and_then(|info| info.cover_data_url.as_deref()) {
             Some(cover) => match self.write_cover(&work_id, cover) {
-                Ok(path) => Some(path),
-                Err(CoreError::UnsupportedFormat { .. }) => None,
+                Ok((stored, guard)) => (Some(stored), guard),
+                Err(CoreError::UnsupportedFormat { .. }) => (None, TempCover(None)),
                 Err(err) => return Err(err),
             },
-            None => None,
-        });
+            None => (None, TempCover(None)),
+        };
         let now = now_utc_iso();
         let edition_id = uuid::Uuid::new_v4().to_string();
         let source_id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO works(work_id,title,author,status,series_name,volume_number,cover_path,created_at,updated_at)
-             VALUES(?1,?2,?3,'unread',?4,?5,?6,?7,?7)",
-            params![work_id, title, author, series_name, volume_number, temp_cover.0.as_ref().map(|p| p.to_string_lossy().into_owned()), now],
+            "INSERT INTO works(work_id,title,author,status,series_name,volume_number,cover_path,cover_sha256,cover_mime,cover_updated_at,created_at,updated_at)
+             VALUES(?1,?2,?3,'unread',?4,?5,?6,?7,?8,?9,?10,?10)",
+            params![
+                work_id,
+                title,
+                author,
+                series_name,
+                volume_number,
+                stored_cover.as_ref().map(|c| c.path.to_string_lossy().into_owned()),
+                stored_cover.as_ref().map(|c| c.sha256.as_str()),
+                stored_cover.as_ref().map(|c| c.mime),
+                stored_cover.as_ref().map(|_| now.as_str()),
+                now,
+            ],
         )?;
         tx.execute(
             "INSERT INTO editions(edition_id,work_id,label,created_at) VALUES(?1,?2,'原版',?3)",

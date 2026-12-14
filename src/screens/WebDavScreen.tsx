@@ -1,4 +1,9 @@
 import type { CacheWebDavBookInput, RecoveryPreview } from "../types";
+import {
+  downscaleCoverDataUrl,
+  ensurePdfCoverThumbnailForSource,
+  workCoverSrc,
+} from "../coverThumbnail";
 import { createEffect, createMemo, createSignal, createStore, flush, For, onCleanup, Show, useContext } from "solid-js";
 import { BookCacheProgress } from "../components/BookCacheProgress";
 import { ipc, type DavAccountPublic, type DavDirectoryEntry, type DavPreset, type SaveDavAccountInput } from "../ipc";
@@ -312,20 +317,24 @@ export function WebDavScreen() {
         if (!response.candidates.length) {
           const book = response.inspection;
           const title = book.title || entry.displayName.replace(BOOK_EXTENSION, "");
+          const compactCover = await downscaleCoverDataUrl(book.coverDataUrl);
           const works = await ipc.upsertSourceAndPosition({
             providerId: book.providerId, title, author: book.author ?? "", url: local.path,
             identityKey: book.identityKey || `${book.providerId}:sha256:${book.fileHash.slice(0, 24)}`,
             language: book.language, fileHash: book.fileHash, fileSize: book.fileSize,
             editionLabel: book.editionLabel, detectedDirection: book.detectedDirection,
             directionPref: book.detectedDirection ? "auto" : "vertical-rl",
-            seriesName: book.seriesName, volumeNumber: book.volumeNumber, coverDataUrl: book.coverDataUrl,
+            seriesName: book.seriesName, volumeNumber: book.volumeNumber, coverDataUrl: compactCover,
             relation: "separate",
           }, { accountId: local.accountId, href: local.href });
           if (!stillHere()) return;
-          const source = works.flatMap((work) => work.editions.flatMap((edition) => edition.sources))
-            .find((item) => item.url === local.path && item.davHref === local.href);
+          const pair = works.flatMap((work) => work.editions.flatMap((edition) => edition.sources.map((item) => ({ work, item }))))
+            .find(({ item }) => item.url === local.path && item.davHref === local.href);
+          if (book.format === "pdf" && pair && !workCoverSrc(pair.work)) {
+            void ensurePdfCoverThumbnailForSource(pair.item.sourceId, pair.work.workId, actions.updateWorks);
+          }
           if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
-          await actions.completeLocalImport(works, source ?? null, title);
+          await actions.completeLocalImport(works, pair?.item ?? null, title);
           return;
         }
       }

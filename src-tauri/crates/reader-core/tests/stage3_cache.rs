@@ -1046,7 +1046,12 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
     // Materializing placeholder B with the identical file_hash deduplicates into A,
     // removes B's redundant work/edition/source (including any existing managed cover on B's work),
     // records all 3 tombstones, preserves B's href as an alias so rescanning skips both, and leaves no orphan cover.
+    // Saving an identical cover onto B deduplicates to the same content-addressed file;
+    // replacing B with a distinct cover creates a second file that is cleaned up when B deduplicates into A.
     store.save_work_cover(&src_b.work_id, png).unwrap();
+    assert_eq!(std::fs::read_dir(tmp.path().join("covers")).unwrap().count(), 1);
+    let png_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    store.save_work_cover(&src_b.work_id, png_b).unwrap();
     assert_eq!(std::fs::read_dir(tmp.path().join("covers")).unwrap().count(), 2);
     let mat_b = store.materialize_dav_source_with_enrichment(
         &src_b.source_id, &same_inspection, None, Some(&src_b), true,
@@ -1098,7 +1103,11 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
     assert!(!materialized_in_place.content_missing);
     assert!(!materialized_in_place.metadata_placeholder);
     assert!(materialized_in_place.position.is_some());
-    assert_eq!(std::fs::read_dir(tmp.path().join("covers")).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(tmp.path().join("covers")).unwrap().count(), 1);
+    assert_eq!(
+        store.get_work(&src_c.work_id).unwrap().unwrap().cover_data_url.as_deref(),
+        Some(png)
+    );
 
     // Deduplicating into a synced source that has content_missing=1 materializes that surviving source
     // inside the same transaction so opening it does not prompt for recovery again.
@@ -1399,4 +1408,63 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
     assert_eq!(healed.position.as_ref().and_then(|p| p.chapter_id.as_deref()), Some("ch-1"));
     assert_eq!(healed.position.as_ref().and_then(|p| p.paragraph_index), Some(12));
     assert!(!store_local.import_dav_metadata_record("a", "novels/synced-heal.txt", "synced-heal.txt", Some(cached_bytes.len() as u64), None, Some(local_gen), None).unwrap());
+}
+
+#[test]
+fn cover_protocol_validator_and_prefix_serving_enforce_strict_filenames_and_legacy_fallback() {
+    let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        reader_core::parse_cover_filename(&format!("{valid_sha}.jpg")),
+        Some((valid_sha, "jpg", "image/jpeg")),
+    );
+    assert_eq!(
+        reader_core::parse_cover_filename(&format!("{valid_sha}.webp")),
+        Some((valid_sha, "webp", "image/webp")),
+    );
+    for invalid in [
+        "",
+        "../secret.jpg",
+        &format!("nested/{valid_sha}.jpg"),
+        &format!("{valid_sha}.svg"),
+        &format!("{valid_sha}.jpg.png"),
+        &format!("{}.jpg", "A".repeat(64)),
+        "short.jpg",
+    ] {
+        assert_eq!(reader_core::parse_cover_filename(invalid), None, "should reject {invalid}");
+    }
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("covers.db");
+    let mut store = ReaderStore::open(&db_path, None).unwrap();
+    store.set_cover_url_prefix("http://cover.localhost");
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    // Content-addressed cover serves cover_url with cover_data_url omitted (zero base64 IPC).
+    let works = store.upsert_source_and_position(reader_core::UpsertSourceInput {
+        source_id: Some("s-new".into()), target_work_id: None, relation: None,
+        provider_id: "local-epub".into(), identity_key: "isbn:9789864770014".into(),
+        title: "Cached Book".into(), author: "Author".into(), url: "/tmp/cached.epub".into(),
+        language: None, series_name: None, volume_number: None, cover_data_url: Some(png.into()),
+        file_hash: Some("e".repeat(64)), file_size: Some(12), edition_label: None,
+        detected_direction: None, direction_pref: None, position: None,
+    }).unwrap();
+    let w = &works[0];
+    let sha = w.cover_sha256.as_deref().unwrap();
+    assert_eq!(w.cover_url.as_deref(), Some(format!("http://cover.localhost/{sha}.png").as_str()));
+    assert_eq!(w.cover_data_url, None);
+
+    // Legacy v0.4.0 row (cover_path without cover_sha256) gracefully falls back to cover_data_url.
+    let legacy_path = tmp.path().join("covers").join("legacy-cover.png");
+    let legacy_bytes = b"\x89PNG\r\n\x1a\nlegacy";
+    fs::write(&legacy_path, legacy_bytes).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO works(work_id,title,author,status,cover_path,created_at,updated_at)
+         VALUES('w-legacy','Legacy','','unread',?1,'ts','ts')",
+        [legacy_path.to_string_lossy().into_owned()],
+    ).unwrap();
+    drop(conn);
+    let legacy = store.get_work("w-legacy").unwrap().unwrap();
+    assert_eq!(legacy.cover_url, None);
+    assert!(legacy.cover_data_url.as_deref().is_some_and(|v| v.starts_with("data:image/png;base64,")));
 }

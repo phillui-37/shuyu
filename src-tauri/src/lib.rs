@@ -123,6 +123,45 @@ pub fn run() {
                 }
             });
         })
+        .register_asynchronous_uri_scheme_protocol("cover", |ctx, req, responder| {
+            // Only the trusted main reader webview may access cached bookshelf thumbnails.
+            if ctx.webview_label() != "main" {
+                responder.respond(epub_error_response(403, "Forbidden"));
+                return;
+            }
+            if req.method() != tauri::http::Method::GET {
+                responder.respond(epub_error_response(405, "Method Not Allowed"));
+                return;
+            }
+            let raw_name = req.uri().path().trim_start_matches('/').to_string();
+            let Some((sha256, ext, mime)) = reader_core::parse_cover_filename(&raw_name) else {
+                responder.respond(epub_error_response(400, "Invalid cover asset URL"));
+                return;
+            };
+            let file_name = format!("{sha256}.{ext}");
+            let app_handle = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let adapter = app_handle.state::<BackendAdapter>();
+                let path = adapter.data_dir.join("covers").join(&file_name);
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "private, max-age=31536000, immutable")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", "default-src 'none'")
+                            .body(bytes)
+                            .unwrap_or_else(|_| epub_error_response(500, "Failed to build response"));
+                        responder.respond(resp);
+                    }
+                    Err(_) => {
+                        responder.respond(epub_error_response(404, "Cover not found"));
+                    }
+                }
+            });
+        })
         .setup(|app| {
             let win_cfg = app
                 .config()

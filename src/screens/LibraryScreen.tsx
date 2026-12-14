@@ -1,4 +1,5 @@
 import { createMemo, For, Show, useContext } from "solid-js";
+import { workCoverSrc } from "../coverThumbnail";
 import type { WorkStatus, WorkSummary } from "../ipc";
 import { groupWorksBySeries } from "../pagination";
 import {
@@ -30,7 +31,7 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
       <div class="work-head">
         <div class="work-title-row">
           <Show
-            when={props.work.coverDataUrl}
+            when={workCoverSrc(props.work)}
             fallback={
               <div class="work-thumb placeholder" aria-hidden="true">
                 {placeholderTitle()}
@@ -38,7 +39,13 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
             }
           >
             {(cover) => (
-              <img class="work-thumb" src={cover()} alt={props.work.title} />
+              <img
+                class="work-thumb"
+                src={cover()}
+                alt={props.work.title}
+                loading="lazy"
+                decoding="async"
+              />
             )}
           </Show>
           <div>
@@ -193,7 +200,7 @@ export function LibraryScreen() {
         {(entry) => (
           <section class="hero">
             <Show
-              when={entry().work.coverDataUrl}
+              when={workCoverSrc(entry().work)}
               fallback={
                 <div class="cover" aria-hidden="true">
                   {entry().work.title}
@@ -202,7 +209,12 @@ export function LibraryScreen() {
             >
               {(cover) => (
                 <div class="cover has-img">
-                  <img class="cover-img" src={cover()} alt={entry().work.title} />
+                  <img
+                    class="cover-img"
+                    src={cover()}
+                    alt={entry().work.title}
+                    decoding="async"
+                  />
                 </div>
               )}
             </Show>

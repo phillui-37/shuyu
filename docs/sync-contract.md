@@ -23,7 +23,13 @@ Schema v1 includes `schemaVersion`, optional `operationId`, `ancestorOperationId
 - Works carry bibliographic title, author, series and volume, status, and record timestamps and deletion state. Editions carry work IDs, labels, timestamps and deletion state.
 - Sources carry their work/edition IDs, provider, portable identity, optional file hash and size, source bibliographic metadata and direction. A source may carry a validated DAV-relative href or a sanitized HTTP(S) URL. URL credentials, fragments and query strings are removed, with the validated Kindle JP Cloud Reader ASIN as the query exception.
 - Positions carry source-relative chapter or page identity, EPUB CFI or character/paragraph offsets, PDF page and ratio, short first-line anchor, Kindle Location, optional content hash, precision, direction, spread mode and update time. Chapter URL identifiers are sanitized as well.
-- Account credentials, account configuration, device-local paths and cache bindings, book bytes, covers, WebView cookies and session state stay local to each device.
+- Account credentials, account configuration, device-local paths and cache bindings, book bytes, WebView cookies and session state stay local to each device. Book thumbnails are never placed inside `progress-v1.json`; they sync through a separate content-addressed sidecar cache beside `progress-v1.json`.
+
+## Sidecar thumbnail cache
+
+- Thumbnails are cached locally on each device as content-addressed files under `<data_dir>/covers/<sha256>.<ext>` (JPEG/PNG/WebP/GIF, bounded to 2 MiB; imported and PDF covers are downscaled to compact `<= 240×360` JPEG thumbnails). Tauri serves cached bookshelf thumbnails through the trusted main-webview `cover://` (`http://cover.localhost` on Windows/Android) protocol with `Cache-Control: private, max-age=31536000, immutable` so `WorkSummary` payloads omit redundant inline base64 data.
+- During `sync_now`, after progress sync finishes, a best-effort sidecar thumbnail pass exchanges `<sync_parent>/thumbnails/index-v1.json` and immutable blobs `<sync_parent>/thumbnails/<sha256>.<ext>` (under the sync directory or WebDAV parent collection of `sync_href`).
+- `progress-v1.json` stays untouched and schema-v1 compatible. Blobs are uploaded with `If-None-Match: *` before updating `index-v1.json`, merged last-writer-wins with `sync_aliases` remapping and tombstone pruning, and SHA-256 verified before caching locally for bookshelf display (including offline and `contentMissing` works).
 
 ## Merge and conflict protocol
 

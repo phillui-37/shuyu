@@ -1,6 +1,9 @@
 use super::{find_candidates, recover_source, BackendAdapter, RecoveryConfirmation};
 use reader_core::cache::CacheResult;
-use reader_core::sync::{self, ConflictChoice, DirectorySyncAdapter, SyncOutcome, SyncStateSummary, WebDavSyncAdapter};
+use reader_core::sync::{
+    self, ConflictChoice, DirectorySyncAdapter, DirectoryThumbnailSyncAdapter, SyncOutcome,
+    SyncStateSummary, WebDavSyncAdapter, WebDavThumbnailSyncAdapter,
+};
 #[cfg(dev_checks)]
 use reader_core::sync::{
     DirectoryManualChecksAdapter, ManualChecksSyncOutcome, WebDavManualChecksAdapter,
@@ -25,7 +28,8 @@ pub(super) async fn run<T: Send + 'static>(
     let db_path = adapter.db_path.clone();
     let data_dir = adapter.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let store = ReaderStore::open_existing(&db_path).map_err(ipc_error)?;
+        let mut store = ReaderStore::open_existing(&db_path).map_err(ipc_error)?;
+        store.set_cover_url_prefix(super::cover_asset_url_prefix());
         job(store, data_dir)
     })
     .await
@@ -524,15 +528,29 @@ pub async fn sync_now(
                         }
                     }
                 }
+                let thumb_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
                 let dav = WebDavClient::new(config).map_err(ipc_error)?;
-                sync::sync_with_adapter(&store, &WebDavSyncAdapter::new(&target_id, dav), &device_id)
+                let outcome = sync::sync_with_adapter(&store, &WebDavSyncAdapter::new(&target_id, dav), &device_id)
+                    .map_err(ipc_error)?;
+                if let Ok(thumb_adapter) = WebDavThumbnailSyncAdapter::new(thumb_dav) {
+                    if let Err(err) = sync::sync_thumbnails_with_adapter(&store, &target_id, &thumb_adapter) {
+                        eprintln!("[shuyu] webdav thumbnail sync skipped: {err}");
+                    }
+                }
+                Ok::<SyncOutcome, String>(outcome)
             }
             SyncBackend::Directory => {
                 let directory = directory_path.filter(|path| !path.trim().is_empty())
                     .map_or_else(|| data_dir.join("sync-test-dir"), PathBuf::from);
-                sync::sync_with_adapter(&store, &DirectorySyncAdapter::new(&target_id, directory), &device_id)
+                let outcome = sync::sync_with_adapter(&store, &DirectorySyncAdapter::new(&target_id, &directory), &device_id)
+                    .map_err(ipc_error)?;
+                let thumb_adapter = DirectoryThumbnailSyncAdapter::new(&directory);
+                if let Err(err) = sync::sync_thumbnails_with_adapter(&store, &target_id, &thumb_adapter) {
+                    eprintln!("[shuyu] directory thumbnail sync skipped: {err}");
+                }
+                Ok(outcome)
             }
-        }.map_err(ipc_error)?;
+        }?;
         Ok(SyncNowResponse {
             outcome,
             state: sync::get_sync_state(&store, &target_id).map_err(ipc_error)?,

@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show, useContext } from "solid-js";
+import { workCoverSrc } from "../coverThumbnail";
 import type { WorkStatus } from "../ipc";
 import {
   DIRECTION_LABELS,
@@ -137,9 +138,9 @@ export function WorkDetailsDialog() {
             >
               <div class="overlay-section">
                 <div class="import-summary-row">
-                  <Show when={current().coverDataUrl}>
+                  <Show when={workCoverSrc(current())}>
                     {(cover) => (
-                      <img class="import-cover-preview" src={cover()} alt={current().title} />
+                      <img class="import-cover-preview" src={cover()} alt={current().title} decoding="async" />
                     )}
                   </Show>
                   <div class="import-summary-meta">
