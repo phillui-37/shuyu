@@ -12,6 +12,7 @@
   --wash: light-dark(#23231e38, #00000066);
   --pass: light-dark(#4d6b3c, #b8d3a2);
   --partial: light-dark(#8a6420, #e7c788);
+  --warn: var(--partial);
   --fail: var(--accent);
   --sans: "Noto Sans TC", "Noto Sans JP", sans-serif;
   --serif: "Noto Serif TC", "Noto Serif JP", serif;
@@ -221,8 +222,8 @@ body:not([data-mode="reader"])::before {
 .cover {
   width: 96px; aspect-ratio: 2 / 3; border-radius: 2px var(--radius) var(--radius) 2px;
   box-shadow: inset 5px 0 #0002, 2px 4px 7px #0002;
-  background: linear-gradient(154deg, transparent 53%, #c7a66d 53% 56%, #5a4a3a 56% 68%, #b9a88a 68% 72%, #4d3b30 72%), #e8deba;
-  color: #3a2c24; padding: 12px 9px 9px 15px; font: 600 16px/1.25 var(--serif);
+  background: linear-gradient(154deg, transparent 53%, #c7a66d 53% 56%, #5a4a3a 56% 68%, #b9a88a 68% 72%, #4d3b30 72%), #e8deba; /* theme-invariant: generated book cover artwork */
+  color: #3a2c24; padding: 12px 9px 9px 15px; font: 600 16px/1.25 var(--serif); /* theme-invariant: ink on fixed cover artwork */
   writing-mode: vertical-rl; letter-spacing: 0.1em; overflow: hidden;
 }
 .work { margin-bottom: 26px; min-width: 0; }
@@ -474,7 +475,7 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   mask-image: linear-gradient(to right, transparent, #000 10%, #000 90%, transparent);
 }
 .local-hud-ticker[data-tone="warn"] {
-  color: var(--warn, #9a4a1a);
+  color: var(--warn);
 }
 .local-hud-ticker[data-tone="success"] {
   color: var(--accent);
@@ -699,7 +700,7 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
 }
 .pdf-page-canvas {
   box-shadow: 0 2px 10px #0000001a;
-  background: #fff;
+  background: #fff; /* theme-invariant: PDF pages render dark ink on white paper */
 }
 .pdf-mock-page {
   width: min(360px, 44vw);
@@ -802,8 +803,8 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   display: block;
 }
 .work-thumb.placeholder {
-  background: linear-gradient(154deg, transparent 53%, #c7a66d 53% 57%, #5a4a3a 57% 70%, #b9a88a 70% 74%, #4d3b30 74%), #e8deba;
-  color: #3a2c24;
+  background: linear-gradient(154deg, transparent 53%, #c7a66d 53% 57%, #5a4a3a 57% 70%, #b9a88a 70% 74%, #4d3b30 74%), #e8deba; /* theme-invariant: generated book cover thumbnail */
+  color: #3a2c24; /* theme-invariant: ink on fixed cover thumbnail */
   padding: 5px 4px;
   font: 600 10px/1.15 var(--serif);
   writing-mode: vertical-rl;
