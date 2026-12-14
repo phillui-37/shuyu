@@ -703,4 +703,13 @@ test("android/mobile invariant lint catches missing HUD overflow containment or 
     pluginKt: base.pluginKt.replace("fun getBatteryStatus", "fun removedBattery"),
   });
   assert.ok(missingBattery.some((e: string) => /getBatteryStatus/.test(e)));
+
+  const invisiblePressedChip = checkAndroidReaderInvariants({
+    ...base,
+    stylesCss: `${base.stylesCss}\nbutton.primary[aria-pressed="true"] { color: var(--accent); }\n`,
+  });
+  assert.ok(
+    invisiblePressedChip.some((e: string) => /pressed primary button/i.test(e)),
+    "expected invariant check to flag pressed primary HUD chip when color matches background",
+  );
 });
