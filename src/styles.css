@@ -62,7 +62,7 @@ button:disabled { opacity: 0.42; cursor: default; border-color: var(--rule); }
 button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 button.quiet { border-color: transparent; color: var(--dim); }
 button.quiet:hover { color: var(--accent); }
-button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 700; box-shadow: inset 0 -2px var(--accent); }
+button[aria-pressed="true"]:not(.primary) { border-color: var(--accent); color: var(--accent); font-weight: 700; box-shadow: inset 0 -2px var(--accent); }
 :is(button, input, textarea, select, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input, textarea {
   width: 100%;

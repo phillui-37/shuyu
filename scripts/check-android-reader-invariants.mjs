@@ -43,6 +43,87 @@ function findRules(rules, predicate) {
   return rules.filter((r) => predicate(r.selector));
 }
 
+function parseDeclarations(body) {
+  const decls = new Map();
+  for (const part of body.split(";")) {
+    const idx = part.indexOf(":");
+    if (idx < 0) continue;
+    const prop = part.slice(0, idx).trim().toLowerCase();
+    const val = part.slice(idx + 1).trim();
+    if (prop && val) decls.set(prop, val);
+  }
+  return decls;
+}
+
+/**
+ * Evaluate a simple single-element selector against a `<button class="btn hud-chip primary" aria-pressed="true">`
+ * element and return its CSS specificity `[ids, classesAndAttrs, types]`, or `null` if it does not match.
+ */
+function matchPressedPrimaryButton(selector) {
+  const s = selector.trim();
+  if (!s || /[\s>+~]/.test(s)) return null;
+  if (/:(?:hover|focus|focus-visible|active|disabled|before|after)\b/.test(s)) return null;
+
+  let rest = s;
+  let classes = 0;
+  let types = 0;
+
+  // Handle :not(...) negations
+  let negated = false;
+  rest = rest.replace(/:not\(([^)]+)\)/g, (_m, inner) => {
+    const arg = inner.trim();
+    if (arg === ".primary" || arg === ".btn" || arg === ".hud-chip" || arg === "button" || arg === '[aria-pressed="true"]') {
+      negated = true;
+    }
+    classes += 1;
+    return "";
+  });
+  if (negated) return null;
+
+  const typeMatch = rest.match(/^[a-zA-Z][\w-]*/);
+  if (typeMatch) {
+    if (typeMatch[0].toLowerCase() !== "button") return null;
+    types += 1;
+    rest = rest.slice(typeMatch[0].length);
+  }
+
+  const tokens = rest.match(/(\.[a-zA-Z_][\w-]*|\[[^\]]+\]|#[a-zA-Z_][\w-]*)/g) ?? [];
+  if (tokens.join("") !== rest) return null;
+
+  const allowedClasses = new Set([".btn", ".hud-chip", ".primary"]);
+  for (const tok of tokens) {
+    if (tok.startsWith("#")) return null;
+    if (tok.startsWith(".")) {
+      if (!allowedClasses.has(tok)) return null;
+      classes += 1;
+    } else if (tok.startsWith("[")) {
+      if (!/^\[aria-pressed\s*=\s*["']?true["']?\]$/.test(tok)) return null;
+      classes += 1;
+    }
+  }
+
+  return [0, classes, types];
+}
+
+function resolvePressedPrimaryButtonProps(cssRules) {
+  const winners = new Map();
+  cssRules.forEach((rule, order) => {
+    const spec = matchPressedPrimaryButton(rule.selector);
+    if (!spec) return;
+    const decls = parseDeclarations(rule.body);
+    for (const [prop, val] of decls) {
+      const prev = winners.get(prop);
+      const cmp = !prev
+        ? 1
+        : spec[0] - prev.spec[0] || spec[1] - prev.spec[1] || spec[2] - prev.spec[2] || order - prev.order;
+      if (cmp >= 0) {
+        winners.set(prop, { val, spec, order, selector: rule.selector });
+      }
+    }
+  });
+  return winners;
+}
+
 function combinedBodies(rules, predicate) {
   return findRules(rules, predicate)
     .map((r) => r.body)
@@ -276,6 +357,14 @@ export function checkAndroidReaderInvariants(files) {
   }
   if (!files.pluginKt.includes("fun getBatteryStatus")) {
     errors.push("ExternalWebViewPlugin.kt: must expose native getBatteryStatus command for Android battery HUD metric.");
+  }
+  const pressedPrimary = resolvePressedPrimaryButtonProps(cssRules);
+  const pressedBg = pressedPrimary.get("background-color")?.val ?? pressedPrimary.get("background")?.val ?? "";
+  const pressedColor = pressedPrimary.get("color")?.val ?? "";
+  if (pressedBg && pressedColor && pressedBg === pressedColor) {
+    errors.push(
+      `src/styles.css: pressed primary button (button.primary[aria-pressed="true"], e.g. selected .hud-chip) resolves identical foreground and background (${pressedColor} on ${pressedBg}), hiding button text.`,
+    );
   }
 
   return errors;
