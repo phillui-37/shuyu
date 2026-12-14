@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint src vite.config.ts && node scripts/check-solid2-config.mjs && node scripts/check-android-reader-invariants.mjs && node scripts/check-release-version.mjs",
+    "lint": "oxlint src vite.config.ts && node scripts/check-solid2-config.mjs && node scripts/check-android-reader-invariants.mjs && node scripts/check-theme-tokens.mjs && node scripts/check-release-version.mjs",
     "test:frontend": "node --test src/__tests__/*.test.ts",
     "test:rust": "cargo test --manifest-path src-tauri/crates/reader-core/Cargo.toml --offline",
     "check:dev-checks-gate": "node scripts/check-dev-checks-gate.mjs",
