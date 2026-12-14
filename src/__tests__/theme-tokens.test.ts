@@ -33,7 +33,7 @@ test("theme lint catches undefined color tokens and dark-only contrast regressio
   const brokenWarn = checkThemeTokens({
     ...base,
     stylesCss: base.stylesCss
-      .replace("  --warn: var(--partial);\n", "")
+      .replace(/^\s*--warn:\s*var\(--partial\);\r?\n/m, "")
       .replace("color: var(--warn);", "color: var(--warn, #9a4a1a);"),
   });
   assert.ok(
