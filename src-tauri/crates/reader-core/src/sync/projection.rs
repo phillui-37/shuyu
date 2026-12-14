@@ -66,20 +66,29 @@ pub(super) fn capture(store: &ReaderStore) -> Result<SyncSnapshot, CoreError> {
 
 pub(super) fn apply(
     tx: &Transaction<'_>, before: &SyncSnapshot, after: &SyncSnapshot, aliases: &[SyncAlias],
-) -> Result<(), CoreError> {
+) -> Result<Vec<String>, CoreError> {
     let now = now_utc_iso();
     let mut changed_activity = BTreeSet::new();
+    let mut deleted_covers = Vec::new();
     for (id, work) in &after.works {
         if work.deleted || before.works.get(id) == Some(work) { continue; }
         let cover = aliases.iter().find(|alias| alias.kind == "work" && alias.canonical_id == *id
             && before.works.contains_key(&alias.alias_id))
             .map(|alias| alias.alias_id.as_str());
         tx.execute(
-            "INSERT INTO works(work_id,title,author,status,series_name,volume_number,created_at,updated_at,cover_path)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?7,(SELECT cover_path FROM works WHERE work_id=?8))
+            "INSERT INTO works(work_id,title,author,status,series_name,volume_number,created_at,updated_at,
+                cover_path,cover_sha256,cover_mime,cover_updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?7,
+                (SELECT cover_path FROM works WHERE work_id=?8),
+                (SELECT cover_sha256 FROM works WHERE work_id=?8),
+                (SELECT cover_mime FROM works WHERE work_id=?8),
+                (SELECT cover_updated_at FROM works WHERE work_id=?8))
              ON CONFLICT(work_id) DO UPDATE SET title=excluded.title,author=excluded.author,status=excluded.status,
                series_name=excluded.series_name,volume_number=excluded.volume_number,updated_at=excluded.updated_at,
-               cover_path=COALESCE(works.cover_path,excluded.cover_path)",
+               cover_path=COALESCE(works.cover_path,excluded.cover_path),
+               cover_sha256=COALESCE(works.cover_sha256,excluded.cover_sha256),
+               cover_mime=COALESCE(works.cover_mime,excluded.cover_mime),
+               cover_updated_at=COALESCE(works.cover_updated_at,excluded.cover_updated_at)",
             params![id, work.title, work.author, work.status.as_str(), work.series_name, work.volume_number,
                 work.updated_at, cover],
         )?;
@@ -191,6 +200,13 @@ pub(super) fn apply(
         tx.execute("DELETE FROM editions WHERE edition_id=?1", [id])?;
     }
     for id in before.works.keys().filter(|id| after.works.get(*id).is_none_or(|work| work.deleted)) {
+        if let Some(cover_path) = tx
+            .query_row("SELECT cover_path FROM works WHERE work_id=?1", [id], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+        {
+            deleted_covers.push(cover_path);
+        }
         tx.execute("DELETE FROM works WHERE work_id=?1", [id])?;
     }
     for id in changed_activity {
@@ -218,6 +234,6 @@ pub(super) fn apply(
             tx.execute("DELETE FROM deleted_entities WHERE entity_kind=?1 AND entity_id=?2", params![kind,id])?;
         }
     }
-    Ok(())
+    Ok(deleted_covers)
 }
 

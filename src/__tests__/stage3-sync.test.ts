@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { ipc, onBookCacheProgress } from "../ipc.ts";
+import { computeThumbnailDimensions, workCoverSrc } from "../coverThumbnail.ts";
 import { createMockStage3 } from "../mock-stage3.ts";
 import { mockSetRemotePosition } from "../mock.ts";
 import {
@@ -498,4 +499,40 @@ test("manual checks sync resolves into a dedicated dev-checks subdir, enforces s
   const second = await ipc.syncManualChecks({ backend: "webdav", accountId: syncAccountId });
   assert.equal(second.uploaded, false);
   assert.equal(second.revision, first.revision);
+});
+
+test("bookshelf thumbnail helpers bound dimensions, prefer cached coverUrl, and sync sidecar covers cleanly", async () => {
+  assert.deepEqual(computeThumbnailDimensions(1200, 1800), { width: 240, height: 360 });
+  assert.deepEqual(computeThumbnailDimensions(1000, 500), { width: 240, height: 120 });
+  assert.deepEqual(computeThumbnailDimensions(120, 180), { width: 120, height: 180 });
+  assert.deepEqual(computeThumbnailDimensions(0, -10), { width: 1, height: 1 });
+
+  assert.equal(
+    workCoverSrc({ coverUrl: "cover://localhost/abc.jpg", coverDataUrl: "data:image/jpeg;base64,AA==" }),
+    "cover://localhost/abc.jpg",
+  );
+  assert.equal(
+    workCoverSrc({ coverUrl: null, coverDataUrl: "data:image/jpeg;base64,AA==" }),
+    "data:image/jpeg;base64,AA==",
+  );
+  assert.equal(workCoverSrc({ coverUrl: null, coverDataUrl: null }), null);
+
+  const boot = await ipc.getBootstrapState();
+  const work = boot.works[0]!;
+  const cover = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  await ipc.saveWorkCover(work.workId, cover);
+
+  const targetId = "dir:thumb-mock-sync";
+  const synced = await ipc.syncNow({ targetId, backend: "directory" });
+  assert.equal(synced.outcome.status, "synced");
+  assert.equal(synced.state.pendingChangesCount, 0);
+  const syncedWork = synced.works.find((item) => item.workId === work.workId);
+  assert.equal(syncedWork?.coverDataUrl, cover);
+
+  // Clearing the local work's cover in memory and re-syncing restores it from the sidecar thumbnail cache.
+  await ipc.saveWorkCover(work.workId, "");
+  const restored = await ipc.syncNow({ targetId, backend: "directory" });
+  assert.equal(restored.outcome.status, "synced");
+  assert.equal(restored.state.pendingChangesCount, 0);
+  assert.equal(restored.works.find((item) => item.workId === work.workId)?.coverDataUrl, cover);
 });

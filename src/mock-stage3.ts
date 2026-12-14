@@ -28,6 +28,9 @@ export function enrichMockPlaceholder(
 ) {
   const wasPlaceholder = Boolean(source.metadataPlaceholder);
   source.metadataPlaceholder = false;
+  if (parentWork && !parentWork.coverDataUrl && !parentWork.coverUrl && info.coverDataUrl) {
+    parentWork.coverDataUrl = info.coverDataUrl;
+  }
   if (!wasPlaceholder) return;
   const oldTitle = source.title;
   const nextTitle = info.title?.trim() || source.title;
@@ -37,6 +40,7 @@ export function enrichMockPlaceholder(
   if (parentWork) {
     if (!parentWork.title.trim() || parentWork.title === oldTitle) parentWork.title = nextTitle;
     if (!parentWork.author.trim()) parentWork.author = nextAuthor;
+    if (info.coverDataUrl) parentWork.coverDataUrl = info.coverDataUrl;
   }
 }
 
@@ -171,6 +175,7 @@ function safeHref(value: string): string {
 interface Target {
   baseline: Map<string, unknown>;
   remote: Map<string, unknown>;
+  thumbnails: Map<string, string>;
   conflicts: SyncConflictRecord[];
   revision: string | null;
   syncedAt: string | null;
@@ -236,7 +241,7 @@ export function createMockStage3(
   function target(id: string): Target {
     const existing = targets.get(id);
     if (existing) return existing;
-    const next = { baseline: new Map(), remote: new Map(), conflicts: [], revision: null, syncedAt: null };
+    const next = { baseline: new Map(), remote: new Map(), thumbnails: new Map(), conflicts: [], revision: null, syncedAt: null };
     targets.set(id, next);
     return next;
   }
@@ -310,6 +315,16 @@ export function createMockStage3(
       t.remote = merged;
       t.baseline = new Map(merged);
       t.syncedAt = TICK;
+    }
+    // Sidecar thumbnail cache: exchange thumbnails without affecting progress snapshot conflicts.
+    for (const work of works()) {
+      const localCover = work.coverDataUrl || null;
+      const remoteCover = t.thumbnails.get(work.workId) ?? null;
+      if (localCover && localCover !== remoteCover) {
+        t.thumbnails.set(work.workId, localCover);
+      } else if (!localCover && remoteCover) {
+        work.coverDataUrl = remoteCover;
+      }
     }
     return {
       outcome: { status: conflicts.length ? "conflict" : "synced", conflicts: copy(conflicts), revision: t.revision },

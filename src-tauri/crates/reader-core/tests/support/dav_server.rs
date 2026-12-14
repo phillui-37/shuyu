@@ -29,7 +29,10 @@ pub struct State {
 impl State {
     fn etag(&self, path: &str) -> String {
         let prefix = if self.weak { "W/" } else { "" };
-        if path.ends_with("progress-v1.json") || path.ends_with("manual-checks-v1.json") {
+        if path.ends_with("progress-v1.json")
+            || path.ends_with("manual-checks-v1.json")
+            || path.ends_with("index-v1.json")
+        {
             format!("{prefix}\"sync-{}\"", self.revision)
         } else {
             format!("{prefix}\"book&tag\"")

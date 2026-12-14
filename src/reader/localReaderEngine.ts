@@ -1,4 +1,5 @@
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
+import { renderPdfPageThumbnail, workCoverSrc } from "../coverThumbnail.ts";
 import {
   captureFirstVisibleAnchor,
   findAnchorNode,
@@ -1616,27 +1617,17 @@ export class LocalReaderEngine {
   }
 
   private async ensurePdfCoverThumbnail(): Promise<void> {
-    if (!this.pdfDoc || !this.openResult || this.openResult.work.coverDataUrl || this.destroyed) {
+    if (!this.pdfDoc || !this.openResult || workCoverSrc(this.openResult.work) || this.destroyed) {
       return;
     }
     try {
-      const page1 = await this.pdfDoc.getPage(1);
-      if (this.destroyed) return;
-      const baseVp = page1.getViewport({ scale: 1 });
-      const scale = Math.min(1.5, 240 / Math.max(1, baseVp.width));
-      const vp = page1.getViewport({ scale });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.floor(vp.width));
-      canvas.height = Math.max(1, Math.floor(vp.height));
-      const ctx2d = canvas.getContext("2d");
-      if (!ctx2d) return;
-      await page1.render({ canvasContext: ctx2d, canvas, viewport: vp }).promise;
-      if (this.destroyed || !this.openResult) return;
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
+      const dataUrl = await renderPdfPageThumbnail(this.pdfDoc);
+      if (this.destroyed || !this.openResult || !dataUrl) return;
       const works = await ipc.saveWorkCover(this.openResult.work.workId, dataUrl);
+      const updatedWork = works.find((item) => item.workId === this.openResult?.work.workId);
       this.openResult = {
         ...this.openResult,
-        work: { ...this.openResult.work, coverDataUrl: dataUrl },
+        work: updatedWork ?? { ...this.openResult.work, coverDataUrl: dataUrl },
       };
       this.callbacks.onWorksUpdated(works);
     } catch {

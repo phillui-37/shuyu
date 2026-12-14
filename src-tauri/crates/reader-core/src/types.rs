@@ -625,6 +625,10 @@ pub struct WorkSummary {
     pub volume_number: Option<String>,
     #[serde(default)]
     pub cover_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

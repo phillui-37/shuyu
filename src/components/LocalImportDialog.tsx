@@ -1,5 +1,10 @@
 import { createEffect, createMemo, createSignal, For, Show, useContext } from "solid-js";
 import {
+  downscaleCoverDataUrl,
+  ensurePdfCoverThumbnailForSource,
+  workCoverSrc,
+} from "../coverThumbnail";
+import {
   ipc,
   type CandidateMatch,
   type ReadingDirection,
@@ -135,6 +140,7 @@ export function LocalImportDialog() {
       rawIdKey || `${inspection.providerId}:sha256:${inspection.fileHash.slice(0, 24)}`;
 
     try {
+      const compactCover = await downscaleCoverDataUrl(inspection.coverDataUrl);
       const works = await ipc.upsertSourceAndPosition({
         sourceId: isReuse ? chosenReuse : undefined,
         targetWorkId: targetId,
@@ -147,7 +153,7 @@ export function LocalImportDialog() {
         language: language().trim() || null,
         seriesName: seriesName().trim() || null,
         volumeNumber: volumeNumber().trim() || null,
-        coverDataUrl: inspection.coverDataUrl ?? null,
+        coverDataUrl: compactCover,
         fileHash: inspection.fileHash,
         fileSize: inspection.fileSize,
         editionLabel: editionLabel().trim() || null,
@@ -165,6 +171,14 @@ export function LocalImportDialog() {
           (p) => p.s.fileHash === inspection.fileHash && p.s.url === inspection.filePath,
         ) ||
         allPairs.find((p) => p.s.identityKey === resolvedIdentityKey);
+
+      if (inspection.format === "pdf" && matched && !workCoverSrc(matched.w)) {
+        void ensurePdfCoverThumbnailForSource(
+          matched.s.sourceId,
+          matched.w.workId,
+          actions.updateWorks,
+        );
+      }
 
       await actions.completeLocalImport(works, matched?.s ?? null, cleanTitle);
     } catch (err) {

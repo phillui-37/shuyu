@@ -146,7 +146,7 @@ fn commit(
         BaselineUpdate::Published(revision) | BaselineUpdate::Observed { revision, .. } => revision,
     };
     describe_conflicts(&mut pending.conflicts, target, revision, &aligned_current);
-    apply(&tx, &current, &pending.snapshot, &mappings)?;
+    let deleted_covers = apply(&tx, &current, &pending.snapshot, &mappings)?;
     save_aliases(&tx, target, &mappings)?;
     match baseline {
         BaselineUpdate::Published(_) => {
@@ -203,6 +203,9 @@ fn commit(
         )?;
     }
     tx.commit()?;
+    for cover_path in deleted_covers {
+        store.cleanup_unused_cover(Some(&cover_path));
+    }
     Ok(conflicts)
 }
 
@@ -449,14 +452,18 @@ pub fn resolve_sync_conflict(
         return Err(CoreError::ConflictRevisionMismatch);
     }
     set_conflict_value(&mut previous, &conflict, &conflict.remote)?;
+    let mut deleted_covers = Vec::new();
     if choice == ConflictChoice::Remote {
         set_conflict_value(&mut after, &conflict, &conflict.remote)?;
-        apply(&tx, &before, &after, &[])?;
+        deleted_covers = apply(&tx, &before, &after, &[])?;
     }
     save_baseline(&tx, target_id, &remote_revision, &previous)?;
     tx.execute("DELETE FROM sync_conflicts WHERE conflict_id=?1", [conflict_id])?;
     let remaining = load_conflicts(store, target_id)?;
     tx.commit()?;
+    for cover_path in deleted_covers {
+        store.cleanup_unused_cover(Some(&cover_path));
+    }
     Ok(remaining)
 }
 

@@ -110,6 +110,8 @@ export interface WorkSummary {
   seriesName?: string | null;
   volumeNumber?: string | null;
   coverDataUrl?: string | null;
+  coverUrl?: string | null;
+  coverSha256?: string | null;
 }
 
 export interface WorkDetailsInput {

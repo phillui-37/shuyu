@@ -11,7 +11,10 @@ pub mod update;
 pub mod webdav;
 
 pub use error::CoreError;
-pub use store::{resolve_data_dir, ReaderStore};
+pub use store::{
+    cover_extension_for_mime, cover_mime_for_extension, is_valid_sha256_hex, parse_cover_filename,
+    resolve_data_dir, ReaderStore, MAX_COVER_BYTES,
+};
 pub use types::{
     ExportedSiteProfile, ProfileValidationResult, ProviderObservationStatus, ProviderSpreadAcceptance,
     SiteProfileVersionSummary, BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,

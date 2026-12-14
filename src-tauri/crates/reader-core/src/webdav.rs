@@ -316,6 +316,12 @@ impl WebDavClient {
     pub fn put_bytes_conditional(
         &self, href: &str, bytes: &[u8], expected: &ExpectedRevision,
     ) -> Result<Option<String>, CoreError> {
+        self.put_bytes_conditional_with_content_type(href, bytes, expected, "application/json")
+    }
+
+    pub fn put_bytes_conditional_with_content_type(
+        &self, href: &str, bytes: &[u8], expected: &ExpectedRevision, content_type: &str,
+    ) -> Result<Option<String>, CoreError> {
         let url = join(&self.collection, href)?;
         if url.path().ends_with('/') {
             return Err(CoreError::InvalidDavPath);
@@ -326,7 +332,7 @@ impl WebDavClient {
             ExpectedRevision::Exact(_) => return Err(CoreError::WeakValidator),
         };
         let put = || self.request(Method::PUT, url.clone())
-            .header(header.clone(), validator).header("Content-Type", "application/json")
+            .header(header.clone(), validator).header("Content-Type", content_type)
             .body(bytes.to_vec()).send().map_err(|_| CoreError::Network);
         let mut response = put()?;
         if matches!(expected, ExpectedRevision::Missing) && matches!(response.status().as_u16(), 404 | 409) {
