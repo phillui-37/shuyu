@@ -32,7 +32,9 @@ export function loadFeedback(storage: Storage): FeedbackEntry[] {
 export function addFeedback(storage: Storage, text: string) {
   const last = loadFeedback(storage).at(-1)?.id;
   const sequence = last?.startsWith("note-") ? Number(last.split("-")[1]) + 1 : 1;
-  const id = `note-${String(sequence).padStart(16, "0")}-${crypto.randomUUID()}`;
+  // Unlike randomUUID, getRandomValues is available over LAN HTTP.
+  const suffix = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const id = `note-${String(sequence).padStart(16, "0")}-${suffix}`;
   storage.setItem(ENTRY_PREFIX + id, text);
 }
 
@@ -43,4 +45,16 @@ export function removeFeedback(storage: Storage, id: string) {
 
 export function formatFeedback(entries: FeedbackEntry[]) {
   return entries.map(({ text }, index) => `${index + 1}. ${text}`).join("\n\n");
+}
+
+// Return the same export for manual copying if the browser cannot write it.
+export async function copyFeedback(entries: FeedbackEntry[], clipboard: Pick<Clipboard, "writeText"> | undefined) {
+  const text = formatFeedback(entries);
+  if (!clipboard) return text;
+  try {
+    await clipboard.writeText(text);
+    return null;
+  } catch {
+    return text;
+  }
 }

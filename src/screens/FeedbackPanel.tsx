@@ -1,9 +1,10 @@
 import { createSignal, For, onCleanup, Show } from "solid-js";
-import { addFeedback, formatFeedback, isFeedbackKey, loadFeedback, removeFeedback } from "../feedback";
+import { addFeedback, copyFeedback, isFeedbackKey, loadFeedback, removeFeedback } from "../feedback";
 
 export function FeedbackPanel() {
   const [draft, setDraft] = createSignal("");
   const [message, setMessage] = createSignal("");
+  const [manualCopy, setManualCopy] = createSignal<string | null>(null);
   let initial: ReturnType<typeof loadFeedback>;
   try {
     initial = loadFeedback(localStorage);
@@ -13,6 +14,7 @@ export function FeedbackPanel() {
   const [entries, setEntries] = createSignal(initial);
 
   function refresh() {
+    setManualCopy(null);
     try {
       setEntries(loadFeedback(localStorage));
     } catch (error) {
@@ -40,8 +42,9 @@ export function FeedbackPanel() {
 
   async function copyAll() {
     try {
-      await navigator.clipboard.writeText(formatFeedback(loadFeedback(localStorage)));
-      setMessage("已複製全部問題");
+      const fallback = await copyFeedback(loadFeedback(localStorage), navigator.clipboard);
+      setManualCopy(fallback);
+      setMessage(fallback === null ? "已複製全部問題" : "");
     } catch (error) {
       setMessage(`複製失敗：${String(error)}`);
     }
@@ -69,6 +72,11 @@ export function FeedbackPanel() {
       </ol>
       <button class="btn" disabled={!entries().length} onClick={() => void copyAll()}>複製全部問題</button>
       <Show when={message()}><p role="status">{message()}</p></Show>
+      <Show when={manualCopy()}>
+        <label>無法自動複製，請點選下方文字全選後手動複製
+          <textarea readonly value={manualCopy() ?? ""} onClick={(event) => event.currentTarget.select()} />
+        </label>
+      </Show>
     </section>
   );
 }
