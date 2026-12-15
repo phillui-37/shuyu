@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -113,12 +113,13 @@ pub(super) fn apply(
                 work.updated_at, cover],
         )?;
     }
-    // Preserve device-local tags when reconciliation replaces a work ID.
+    // Existing source IDs can move between works without producing a work alias.
+    let mut tag_destinations = BTreeMap::<&str, BTreeSet<&str>>::new();
     for alias in aliases.iter().filter(|alias| alias.kind == "work"
         && before.works.contains_key(&alias.alias_id)
         && after.works.get(&alias.canonical_id).is_some_and(|work| !work.deleted))
     {
-        merge_work_tags_tx(tx, &alias.alias_id, &alias.canonical_id)?;
+        tag_destinations.entry(&alias.alias_id).or_default().insert(&alias.canonical_id);
     }
     for (id, edition) in &after.editions {
         if edition.deleted || before.editions.get(id) == Some(edition) { continue; }
@@ -136,6 +137,7 @@ pub(super) fn apply(
         if let Some(old) = before.sources.get(id).filter(|old| old.work_id != source.work_id) {
             changed_activity.insert(old.work_id.as_str());
             changed_activity.insert(source.work_id.as_str());
+            tag_destinations.entry(&old.work_id).or_default().insert(&source.work_id);
         }
         let old_id = if before.sources.contains_key(id) {
             id.as_str()
@@ -238,6 +240,13 @@ pub(super) fn apply(
         tx.execute("DELETE FROM editions WHERE edition_id=?1", [id])?;
     }
     for id in before.works.keys().filter(|id| after.works.get(*id).is_none_or(|work| work.deleted)) {
+        // Transfer local tags before the cascade only when the destination is unambiguous.
+        if let Some(target) = tag_destinations.get(id.as_str())
+            .filter(|targets| targets.len() == 1)
+            .and_then(|targets| targets.first())
+        {
+            merge_work_tags_tx(tx, id, target)?;
+        }
         if let Some(cover_path) = tx
             .query_row("SELECT cover_path FROM works WHERE work_id=?1", [id], |row| row.get::<_, Option<String>>(0))
             .optional()?

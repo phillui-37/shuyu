@@ -839,6 +839,66 @@ fn manual_checks_sync_retries_cas_conflict_without_losing_either_device() {
 }
 
 #[test]
+fn remote_merge_preserves_local_volume_tags_without_a_work_alias() {
+    use reader_core::types::ShelfTagScope::Volume;
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:merge", tmp.path().join("sync"));
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let mut b = ReaderStore::open(&tmp.path().join("b.db"), None).unwrap();
+    import(&mut a, "x", 'a', None);
+    import(&mut a, "y", 'b', None);
+    let x = a.get_source("x").unwrap().unwrap().work_id;
+    let y = a.get_source("y").unwrap().unwrap().work_id;
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+
+    b.set_shelf_tags(&x, Volume, &["shared".into(), "from x".into()]).unwrap();
+    b.set_shelf_tags(&y, Volume, &["on y".into(), "shared".into()]).unwrap();
+    import(&mut a, "x", 'a', Some(y.clone()));
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+
+    assert!(b.get_work(&x).unwrap().is_none());
+    assert_eq!(b.get_source("x").unwrap().unwrap().work_id, y);
+    assert_eq!(b.get_work(&y).unwrap().unwrap().volume_tags, ["on y", "shared", "from x"]);
+    sync(&a, &adapter);
+    assert!(a.get_work(&y).unwrap().unwrap().volume_tags.is_empty());
+}
+
+#[test]
+fn remote_source_moves_do_not_copy_tags_from_a_retained_or_split_work() {
+    use reader_core::types::ShelfTagScope::Volume;
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:split", tmp.path().join("sync"));
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let mut b = ReaderStore::open(&tmp.path().join("b.db"), None).unwrap();
+    import(&mut a, "first", 'a', None);
+    let original = a.get_source("first").unwrap().unwrap().work_id;
+    import(&mut a, "second", 'b', Some(original.clone()));
+    import(&mut a, "third", 'c', Some(original.clone()));
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    b.set_shelf_tags(&original, Volume, &["local".into()]).unwrap();
+
+    a.detach_source("first").unwrap();
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    let first = a.get_source("first").unwrap().unwrap().work_id;
+    assert_eq!(b.get_work(&original).unwrap().unwrap().volume_tags, ["local"]);
+    assert!(b.get_work(&first).unwrap().unwrap().volume_tags.is_empty());
+
+    // Between syncs the two remaining sources move to different works.
+    a.detach_source("second").unwrap();
+    import(&mut a, "third", 'c', Some(first));
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    assert!(b.get_work(&original).unwrap().is_none());
+    let works = b.list_works().unwrap();
+    assert_eq!(works.len(), 2);
+    assert!(works.iter().all(|work| work.volume_tags.is_empty()));
+}
+
+#[test]
 fn work_details_updates_sync_across_replicas() {
     let tmp = tempdir().unwrap();
     let adapter = DirectorySyncAdapter::new("dir:work-details", tmp.path().join("sync"));

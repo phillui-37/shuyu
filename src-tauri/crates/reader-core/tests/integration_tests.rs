@@ -354,6 +354,29 @@ fn shelf_tags_follow_the_series_name_and_the_individual_work() {
 }
 
 #[test]
+fn series_tag_keys_match_javascript_trim() {
+    use ShelfTagScope::Series;
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("shelf.db");
+    let mut store = ReaderStore::open(&path, None).unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "INSERT INTO works(work_id,title,series_name,created_at,updated_at) VALUES
+            ('a','First','\u{feff}　Saga \u{feff}',1,1), ('b','Second','Saga',2,2),
+            ('c','Other',NULL,3,3), ('d','Blank',' \u{feff}',4,4);"
+    ).unwrap();
+    store.update_work_details("c", "Other", "", "\u{85}Saga", "", None).unwrap();
+
+    store.set_shelf_tags("a", Series("Saga".into()), &["series".into()]).unwrap();
+    assert_eq!(store.get_work("a").unwrap().unwrap().series_tags, ["series"]);
+    assert_eq!(store.get_work("b").unwrap().unwrap().series_tags, ["series"]);
+    assert!(store.get_work("c").unwrap().unwrap().series_tags.is_empty());
+    assert!(store.set_shelf_tags("c", Series("Saga".into()), &[]).is_err());
+    assert!(store.set_shelf_tags("d", Series("\u{feff}".into()), &["blank".into()]).is_err());
+    store.set_shelf_tags("b", Series("\u{feff} Saga".into()), &[]).unwrap();
+    assert!(store.get_work("a").unwrap().unwrap().series_tags.is_empty());
+}
+
+#[test]
 fn test_script_builders() {
     let probe_js = build_probe_js(None, "bilinovel");
     assert!(probe_js.contains("PROVIDER_ID = \"bilinovel\""));

@@ -1507,7 +1507,7 @@ impl ReaderStore {
             works.push(WorkSummary {
                 volume_tags: work_tags.remove(&work_id).unwrap_or_default(),
                 series_tags: series_name.as_deref()
-                    .and_then(|name| series_tags.get(name.trim())).cloned().unwrap_or_default(),
+                    .and_then(|name| series_tags.get(trim_series_name(name))).cloned().unwrap_or_default(),
                 work_id,
                 title,
                 author,
@@ -1545,7 +1545,7 @@ impl ReaderStore {
             params![
                 title,
                 author.trim(),
-                series_name.trim(),
+                trim_series_name(series_name),
                 volume_number.trim(),
                 status.map(WorkStatus::as_str),
                 now_utc_iso(),
@@ -1572,7 +1572,8 @@ impl ReaderStore {
         ).optional()?.ok_or_else(|| CoreError::NotFound(format!("work '{work_id}'")))?;
         let (key, delete, insert) = match scope {
             ShelfTagScope::Series(expected) => (
-                series.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s == expected.trim())
+                series.as_deref().map(trim_series_name)
+                    .filter(|s| !s.is_empty() && *s == trim_series_name(&expected))
                     .ok_or_else(|| CoreError::NotFound("series".into()))?,
                 "DELETE FROM series_tags WHERE series_name = ?1",
                 "INSERT OR IGNORE INTO series_tags(series_name, tag) VALUES (?1, ?2)",
@@ -2646,6 +2647,11 @@ pub(crate) fn save_reader_settings_with_timestamp_tx(
         params![value, updated_at],
     )?;
     Ok(())
+}
+
+// Match groupWorksBySeries in src/pagination.ts. JS trim includes U+FEFF and excludes U+0085.
+fn trim_series_name(name: &str) -> &str {
+    name.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
 }
 
 fn normalize_match_text(raw: &str) -> String {

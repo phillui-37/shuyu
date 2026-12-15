@@ -13,12 +13,11 @@ test("a tag matches whole series and individual volumes without duplicates", () 
   const work = (workId: string, props: Partial<WorkSummary>): WorkSummary => ({
     workId, title: workId, author: "", status: "unread", editions: [], ...props,
   });
-  const series = { seriesName: " Saga ", seriesTags: ["A"] };
   const works = [
-    work("second", { ...series, volumeNumber: "2", volumeTags: ["B", "A"] }),
-    work("first", { ...series, volumeNumber: "1" }),
+    work("second", { seriesName: "\uFEFF　Saga \uFEFF", seriesTags: ["A"], volumeNumber: "2", volumeTags: ["B", "A"] }),
+    work("first", { seriesName: "Saga", seriesTags: ["A"], volumeNumber: "1" }),
     work("single", { volumeTags: ["A"] }),
-    work("other", { seriesName: "Other", seriesTags: ["B"] }),
+    work("other", { seriesName: "\u0085Saga", seriesTags: ["B"] }),
     work("untagged", {}),
   ];
   assert.deepEqual(shelfTagOptions(works), ["A", "B"]);
@@ -26,7 +25,7 @@ test("a tag matches whole series and individual volumes without duplicates", () 
   const a = groupWorksBySeries(filterWorksByTag(works, "A"));
   assert.deepEqual(a.map((g) => g.works.map((w) => w.workId)), [["first", "second"], ["single"]]);
   const b = groupWorksBySeries(filterWorksByTag(works, "B"));
-  assert.deepEqual(b.map((g) => g.seriesName), ["Saga", "Other"]);
+  assert.deepEqual(b.map((g) => g.seriesName), ["Saga", "\u0085Saga"]);
   assert.deepEqual(b.flatMap((g) => g.works.map((w) => w.workId)), ["second", "other"]);
   assert.deepEqual(filterWorksByTag(works, "missing"), []);
 });
