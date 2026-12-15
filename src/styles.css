@@ -1030,3 +1030,20 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   grid-template-columns: minmax(0, var(--hinge-right)) minmax(0, var(--hinge-left));
   direction: rtl;
 }
+
+/* --- Debug / Feedback --------------------------------------------------------------------- */
+.debug-subnav { margin: 18px 0 14px; }
+.feedback-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.feedback-form { display: grid; gap: 10px; }
+.feedback-error { display: grid; gap: 10px; justify-items: start; }
+textarea.feedback-input { font: inherit; min-height: 88px; background: var(--paper); }
+textarea.feedback-copy-box { min-height: 120px; background: var(--paper); }
+.feedback-list { margin: 0; padding-left: 1.6em; display: grid; gap: 8px; }
+.feedback-item {
+  padding: 6px 10px;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+.feedback-item-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.feedback-item-text { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; padding-top: 8px; }
