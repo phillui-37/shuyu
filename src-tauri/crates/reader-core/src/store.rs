@@ -219,6 +219,13 @@ pub struct ReaderStore {
     cover_url_prefix: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ShelfDeleteOutcome {
+    pub deleted_source_ids: Vec<String>,
+    pub removed_dav_bindings: Vec<(String, String)>,
+    pub works: Vec<WorkSummary>,
+}
+
 impl ReaderStore {
     pub fn open(db_path: &Path, seed_profiles_dir: Option<&Path>) -> Result<Self, CoreError> {
         if db_path != Path::new(":memory:") {
@@ -619,6 +626,30 @@ impl ReaderStore {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM works WHERE cover_path = ?1)",
                 [old],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(true);
+        if !referenced {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub(crate) fn cleanup_unused_imported_file(&self, old_path: &str) {
+        if old_path.trim().is_empty() {
+            return;
+        }
+        let Some(import_dir) = self.data_dir.as_ref().map(|dir| dir.join("imported-books")) else {
+            return;
+        };
+        let path = Path::new(old_path);
+        if path.parent() != Some(import_dir.as_path()) {
+            return;
+        }
+        let referenced = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE url = ?1)",
+                [old_path],
                 |row| row.get::<_, bool>(0),
             )
             .unwrap_or(true);
@@ -2244,6 +2275,198 @@ impl ReaderStore {
 
         tx.commit()?;
         self.list_works()
+    }
+
+    pub fn delete_source(&mut self, source_id: &str) -> Result<ShelfDeleteOutcome, CoreError> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_utc_iso();
+        let row: Option<(String, String, String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT edition_id, work_id, url, dav_account_id, dav_href FROM sources WHERE source_id = ?1",
+                params![source_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        let Some((edition_id, work_id, url, dav_account_id, dav_href)) = row else {
+            return Err(CoreError::NotFound(format!("source '{source_id}'")));
+        };
+        let mut removed_dav_bindings: Vec<(String, String)> = Vec::new();
+        if let (Some(acc), Some(href)) = (dav_account_id, dav_href) {
+            let trimmed = href.trim_start_matches('/');
+            if !acc.trim().is_empty() && !trimmed.is_empty() {
+                removed_dav_bindings.push((acc, trimmed.to_owned()));
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT account_id, href FROM dav_source_aliases WHERE source_id = ?1",
+            )?;
+            let aliases = stmt.query_map([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for alias in aliases {
+                let (acc, href) = alias?;
+                let trimmed = href.trim_start_matches('/').to_owned();
+                if !acc.trim().is_empty() && !trimmed.is_empty() && !removed_dav_bindings.iter().any(|(a, h)| a == &acc && h == &trimmed) {
+                    removed_dav_bindings.push((acc, trimmed));
+                }
+            }
+        }
+        let work_cover: Option<String> = tx
+            .query_row("SELECT cover_path FROM works WHERE work_id = ?1", [&work_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let old_series_id: Option<String> = tx
+            .query_row("SELECT series_id FROM works WHERE work_id = ?1", [&work_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+
+        tx.execute("DELETE FROM sources WHERE source_id = ?1", [source_id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_entities VALUES ('source', ?1, ?2)",
+            params![source_id, now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_entities VALUES ('position', ?1, ?2)",
+            params![source_id, now],
+        )?;
+
+        let edition_sources: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sources WHERE edition_id = ?1",
+            [&edition_id],
+            |r| r.get(0),
+        )?;
+        if edition_sources == 0 {
+            tx.execute("DELETE FROM editions WHERE edition_id = ?1", [&edition_id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_entities VALUES ('edition', ?1, ?2)",
+                params![edition_id, now],
+            )?;
+        }
+
+        let work_sources: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sources WHERE work_id = ?1",
+            [&work_id],
+            |r| r.get(0),
+        )?;
+        let work_deleted = work_sources == 0;
+        if work_deleted {
+            tx.execute("DELETE FROM works WHERE work_id = ?1", [&work_id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_entities VALUES ('work', ?1, ?2)",
+                params![work_id, now],
+            )?;
+            if let Some(old_sid) = old_series_id {
+                prune_empty_series_tx(&tx, &old_sid, &now)?;
+            }
+        } else {
+            recompute_work_last_read_tx(&tx, &work_id, None, &now)?;
+        }
+        tx.commit()?;
+
+        if work_deleted {
+            self.cleanup_unused_cover(work_cover.as_deref());
+        }
+        self.cleanup_unused_imported_file(&url);
+
+        Ok(ShelfDeleteOutcome {
+            deleted_source_ids: vec![source_id.to_owned()],
+            removed_dav_bindings,
+            works: self.list_works()?,
+        })
+    }
+
+    pub fn delete_work(&mut self, work_id: &str) -> Result<ShelfDeleteOutcome, CoreError> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_utc_iso();
+        let work_row: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT cover_path, series_id FROM works WHERE work_id = ?1",
+                [work_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((work_cover, old_series_id)) = work_row else {
+            return Err(CoreError::NotFound(format!("work '{work_id}'")));
+        };
+
+        let edition_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT edition_id FROM editions WHERE work_id = ?1")?;
+            let rows = stmt.query_map([work_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let source_rows: Vec<(String, String, Option<String>, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT source_id, url, dav_account_id, dav_href FROM sources WHERE work_id = ?1",
+            )?;
+            let rows = stmt.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let alias_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT a.account_id, a.href
+                 FROM dav_source_aliases a
+                 JOIN sources s ON s.source_id = a.source_id
+                 WHERE s.work_id = ?1",
+            )?;
+            let rows = stmt.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+
+        let mut deleted_source_ids = Vec::with_capacity(source_rows.len());
+        let mut removed_urls = Vec::with_capacity(source_rows.len());
+        let mut removed_dav_bindings: Vec<(String, String)> = Vec::new();
+        for (sid, url, acc, href) in source_rows {
+            deleted_source_ids.push(sid);
+            removed_urls.push(url);
+            if let (Some(acc), Some(href)) = (acc, href) {
+                let trimmed = href.trim_start_matches('/');
+                if !acc.trim().is_empty() && !trimmed.is_empty() && !removed_dav_bindings.iter().any(|(a, h)| a == &acc && h == trimmed) {
+                    removed_dav_bindings.push((acc, trimmed.to_owned()));
+                }
+            }
+        }
+        for (acc, href) in alias_rows {
+            let trimmed = href.trim_start_matches('/').to_owned();
+            if !acc.trim().is_empty() && !trimmed.is_empty() && !removed_dav_bindings.iter().any(|(a, h)| a == &acc && h == &trimmed) {
+                removed_dav_bindings.push((acc, trimmed));
+            }
+        }
+
+        tx.execute("DELETE FROM works WHERE work_id = ?1", [work_id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_entities VALUES ('work', ?1, ?2)",
+            params![work_id, now],
+        )?;
+        for eid in &edition_ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_entities VALUES ('edition', ?1, ?2)",
+                params![eid, now],
+            )?;
+        }
+        for sid in &deleted_source_ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_entities VALUES ('source', ?1, ?2)",
+                params![sid, now],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_entities VALUES ('position', ?1, ?2)",
+                params![sid, now],
+            )?;
+        }
+        if let Some(old_sid) = old_series_id {
+            prune_empty_series_tx(&tx, &old_sid, &now)?;
+        }
+        tx.commit()?;
+
+        self.cleanup_unused_cover(work_cover.as_deref());
+        for url in &removed_urls {
+            self.cleanup_unused_imported_file(url);
+        }
+
+        Ok(ShelfDeleteOutcome {
+            deleted_source_ids,
+            removed_dav_bindings,
+            works: self.list_works()?,
+        })
     }
 
     pub fn get_work(&self, work_id: &str) -> Result<Option<WorkSummary>, CoreError> {

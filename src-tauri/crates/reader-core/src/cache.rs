@@ -780,5 +780,244 @@ impl BookCache {
             status,
         })
     }
+
+    pub fn clear_source(
+        &self,
+        store: &ReaderStore,
+        source_id: &str,
+        protected_paths: &[PathBuf],
+    ) -> Result<BookCachePruneReport, CoreError> {
+        let protected = self.protected_relative_names(protected_paths);
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<String>, Option<String>, bool)> = tx
+            .query_row(
+                "SELECT url, dav_account_id, dav_href, content_missing FROM sources WHERE source_id=?1",
+                [source_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((url, dav_account_id, dav_href, already_missing)) = row else {
+            return Err(CoreError::NotFound(format!("source '{source_id}'")));
+        };
+        let Some(rel_name) = self.relative_name_for_path(Path::new(&url)) else {
+            tx.commit()?;
+            let status = self.status(store)?;
+            let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+            return Ok(BookCachePruneReport {
+                removed_entries: 0,
+                removed_blobs: 0,
+                freed_bytes: 0,
+                affected_source_ids: Vec::new(),
+                exceeds_limit,
+                status,
+            });
+        };
+        if protected.contains(&rel_name) {
+            return Err(CoreError::PreconditionFailed);
+        }
+
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        if let (Some(acc), Some(href)) = (dav_account_id, dav_href) {
+            let trimmed = href.trim_start_matches('/');
+            if !acc.trim().is_empty() && !trimmed.is_empty() {
+                bindings.push((acc, trimmed.to_owned()));
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT account_id, href FROM dav_source_aliases WHERE source_id=?1",
+            )?;
+            let aliases = stmt.query_map([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for alias in aliases {
+                let (acc, href) = alias?;
+                let trimmed = href.trim_start_matches('/').to_owned();
+                if !acc.trim().is_empty() && !trimmed.is_empty() && !bindings.iter().any(|(a, h)| a == &acc && h == &trimmed) {
+                    bindings.push((acc, trimmed));
+                }
+            }
+        }
+
+        let mut removed_entries = 0usize;
+        for (acc, href) in &bindings {
+            let shared_with_other: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sources WHERE source_id<>?1 AND dav_account_id=?2 AND dav_href=?3 AND content_missing=0
+                    UNION ALL
+                    SELECT 1 FROM dav_source_aliases a JOIN sources s ON s.source_id=a.source_id
+                    WHERE a.source_id<>?1 AND a.account_id=?2 AND a.href=?3 AND s.content_missing=0
+                )",
+                params![source_id, acc, href],
+                |r| r.get(0),
+            )?;
+            if !shared_with_other {
+                removed_entries += tx.execute(
+                    "DELETE FROM book_cache WHERE account_id=?1 AND href=?2",
+                    params![acc, href],
+                )?;
+            }
+        }
+        if bindings.is_empty() {
+            let other_non_missing_uses_blob = {
+                let mut stmt = tx.prepare(
+                    "SELECT url FROM sources WHERE source_id<>?1 AND content_missing=0 AND url<>''",
+                )?;
+                let urls: Vec<String> = stmt.query_map([source_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                urls.iter().any(|u| self.relative_name_for_path(Path::new(u)).as_deref() == Some(rel_name.as_str()))
+            };
+            if !other_non_missing_uses_blob {
+                removed_entries += tx.execute(
+                    "DELETE FROM book_cache WHERE relative_path=?1",
+                    [&rel_name],
+                )?;
+            }
+        }
+
+        let remaining_cache_refs: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM book_cache WHERE relative_path=?1",
+            [&rel_name],
+            |r| r.get(0),
+        )?;
+        let other_sources_using_blob = {
+            let mut stmt = tx.prepare(
+                "SELECT url FROM sources WHERE source_id<>?1 AND content_missing=0 AND url<>''",
+            )?;
+            let urls: Vec<String> = stmt.query_map([source_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            urls.iter().any(|u| self.relative_name_for_path(Path::new(u)).as_deref() == Some(rel_name.as_str()))
+        };
+
+        let (removed_blobs, freed_bytes, affected_source_ids) =
+            if remaining_cache_refs == 0 && !other_sources_using_blob {
+                let mut removed_set = HashSet::new();
+                removed_set.insert(rel_name.clone());
+                let affected = self.mark_sources_missing_for_blobs(&tx, &removed_set)?;
+                match self.unlink_blob(&rel_name)? {
+                    Some(bytes) => (1, bytes, affected),
+                    None => (0, 0, affected),
+                }
+            } else {
+                let mut affected = Vec::new();
+                if !already_missing {
+                    tx.execute(
+                        "UPDATE sources SET content_missing = 1 WHERE source_id = ?1",
+                        [source_id],
+                    )?;
+                    affected.push(source_id.to_owned());
+                }
+                (0, 0, affected)
+            };
+        tx.commit()?;
+
+        let status = self.status(store)?;
+        let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+        Ok(BookCachePruneReport {
+            removed_entries,
+            removed_blobs,
+            freed_bytes,
+            affected_source_ids,
+            exceeds_limit,
+            status,
+        })
+    }
+
+    pub fn clear_unreferenced_bindings(
+        &self,
+        store: &ReaderStore,
+        bindings: &[(String, String)],
+        protected_paths: &[PathBuf],
+    ) -> Result<BookCachePruneReport, CoreError> {
+        if bindings.is_empty() {
+            let status = self.status(store)?;
+            let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+            return Ok(BookCachePruneReport {
+                removed_entries: 0,
+                removed_blobs: 0,
+                freed_bytes: 0,
+                affected_source_ids: Vec::new(),
+                exceeds_limit,
+                status,
+            });
+        }
+        let protected = self.protected_relative_names(protected_paths);
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+        let mut removed_entries = 0usize;
+        let mut candidate_blobs: HashSet<String> = HashSet::new();
+
+        for (account_id, raw_href) in bindings {
+            let href = raw_href.trim_start_matches('/');
+            if account_id.trim().is_empty() || href.is_empty() || !safe_relative(href) {
+                continue;
+            }
+            let still_bound: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sources WHERE dav_account_id=?1 AND dav_href=?2
+                    UNION ALL
+                    SELECT 1 FROM dav_source_aliases WHERE account_id=?1 AND href=?2
+                )",
+                params![account_id, href],
+                |r| r.get(0),
+            )?;
+            if still_bound {
+                continue;
+            }
+            let rel_opt: Option<String> = tx
+                .query_row(
+                    "SELECT relative_path FROM book_cache WHERE account_id=?1 AND href=?2",
+                    params![account_id, href],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(rel_name) = rel_opt else { continue; };
+            if protected.contains(&rel_name) {
+                continue;
+            }
+            removed_entries += tx.execute(
+                "DELETE FROM book_cache WHERE account_id=?1 AND href=?2",
+                params![account_id, href],
+            )?;
+            candidate_blobs.insert(rel_name);
+        }
+
+        let mut removed_blobs = 0usize;
+        let mut freed_bytes = 0u64;
+        if !candidate_blobs.is_empty() {
+            let active_source_blobs: HashSet<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT url FROM sources WHERE content_missing=0 AND url<>''",
+                )?;
+                let urls: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                urls.into_iter()
+                    .filter_map(|u| self.relative_name_for_path(Path::new(&u)))
+                    .collect()
+            };
+            for rel_name in &candidate_blobs {
+                if protected.contains(rel_name) || active_source_blobs.contains(rel_name) {
+                    continue;
+                }
+                let remaining_refs: i64 = tx.query_row(
+                    "SELECT COUNT(1) FROM book_cache WHERE relative_path=?1",
+                    [rel_name],
+                    |r| r.get(0),
+                )?;
+                if remaining_refs == 0 {
+                    if let Some(bytes) = self.unlink_blob(rel_name)? {
+                        removed_blobs += 1;
+                        freed_bytes = freed_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+
+        let status = self.status(store)?;
+        let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+        Ok(BookCachePruneReport {
+            removed_entries,
+            removed_blobs,
+            freed_bytes,
+            affected_source_ids: Vec::new(),
+            exceeds_limit,
+            status,
+        })
+    }
 }
 

@@ -12,6 +12,7 @@ import {
   WORK_STATUS_LABELS,
 } from "../presets";
 import { filterWorksByTag, shelfTagOptions } from "../shelfTags";
+import { formatCacheBytes } from "../stage3-helpers";
 import { AppStoreContext } from "../state/appStore";
 
 const WORK_STATUSES: WorkStatus[] = ["unread", "reading", "read"];
@@ -39,6 +40,9 @@ function ShelfTags(props: { work: WorkSummary; scope: ShelfTagScope; onFilter: (
 
 function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void }) {
   const [, actions] = useContext(AppStoreContext);
+  const [busyKey, setBusyKey] = createSignal<string | null>(null);
+  const [confirmDeleteSourceId, setConfirmDeleteSourceId] = createSignal<string | null>(null);
+  const [confirmDeleteWork, setConfirmDeleteWork] = createSignal(false);
 
   const totalSources = createMemo(() =>
     props.work.editions.reduce((acc, ed) => acc + ed.sources.length, 0),
@@ -47,6 +51,66 @@ function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void })
   const placeholderTitle = createMemo(() =>
     Array.from(props.work.title).slice(0, 6).join(""),
   );
+
+  async function handleClearCopyCache(sourceId: string, title: string) {
+    if (busyKey()) return;
+    setBusyKey(`cache:${sourceId}`);
+    setConfirmDeleteSourceId(null);
+    setConfirmDeleteWork(false);
+    try {
+      const result = await actions.clearSourceCache(sourceId);
+      const freed = result.report.freedBytes;
+      actions.setNotice(
+        result.report.removedBlobs > 0
+          ? `已清除《${title}》的本機快取（釋放 ${formatCacheBytes(freed)}），閱讀進度已保留。`
+          : result.report.removedEntries > 0 || result.report.affectedSourceIds.length > 0
+            ? `已清除《${title}》的本機快取紀錄，閱讀進度已保留。`
+            : `《${title}》並非 WebDAV 快取檔案，未清除。`,
+      );
+    } catch (err) {
+      actions.setNotice(`清除快取失敗：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleDeleteSource(sourceId: string, title: string) {
+    if (busyKey()) return;
+    setBusyKey(`del:${sourceId}`);
+    setConfirmDeleteSourceId(null);
+    try {
+      const result = await actions.deleteSource(sourceId);
+      actions.setNotice(
+        result.report.removedBlobs > 0
+          ? `已刪除書架紀錄《${title}》並釋放 ${formatCacheBytes(result.report.freedBytes)} 快取。`
+          : `已刪除書架紀錄《${title}》。`,
+      );
+    } catch (err) {
+      actions.setNotice(`刪除紀錄失敗：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleDeleteWork() {
+    if (busyKey()) return;
+    const workId = props.work.workId;
+    const title = props.work.title;
+    setBusyKey(`del-work:${workId}`);
+    setConfirmDeleteWork(false);
+    try {
+      const result = await actions.deleteWork(workId);
+      actions.setNotice(
+        result.report.removedBlobs > 0
+          ? `已刪除作品《${title}》並釋放 ${formatCacheBytes(result.report.freedBytes)} 快取。`
+          : `已刪除作品《${title}》。`,
+      );
+    } catch (err) {
+      actions.setNotice(`刪除作品失敗：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }
 
   return (
     <article class="work" data-work-id={props.work.workId}>
@@ -107,10 +171,46 @@ function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void })
           <button
             type="button"
             class="btn btn-work-details"
+            disabled={busyKey() !== null}
             onClick={() => actions.openWorkDetails(props.work.workId)}
           >
             作品詳情
           </button>
+          <Show when={totalSources() > 1}>
+            <Show
+              when={confirmDeleteWork()}
+              fallback={
+                <button
+                  type="button"
+                  class="btn quiet btn-delete-work"
+                  disabled={busyKey() !== null}
+                  onClick={() => {
+                    setConfirmDeleteSourceId(null);
+                    setConfirmDeleteWork(true);
+                  }}
+                >
+                  刪除作品
+                </button>
+              }
+            >
+              <button
+                type="button"
+                class="btn primary btn-confirm-delete-work"
+                disabled={busyKey() !== null}
+                onClick={() => void handleDeleteWork()}
+              >
+                確認刪除作品
+              </button>
+              <button
+                type="button"
+                class="btn quiet"
+                disabled={busyKey() !== null}
+                onClick={() => setConfirmDeleteWork(false)}
+              >
+                取消
+              </button>
+            </Show>
+          </Show>
         </div>
       </div>
 
@@ -148,15 +248,28 @@ function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void })
                       <button
                         type="button"
                         class="btn primary btn-open-source"
+                        disabled={busyKey() !== null}
                         onClick={() => void actions.openReaderForSource(source, props.work)}
                       >
                         {source.contentMissing ? "取得內容並續讀" : "打開"}
                       </button>
+                      <Show when={!source.contentMissing && Boolean(source.davAccountId && source.davHref)}>
+                        <button
+                          type="button"
+                          class="btn quiet btn-clear-source-cache"
+                          title="清除此複本的本機快取檔案（保留書架與閱讀進度）"
+                          disabled={busyKey() !== null}
+                          onClick={() => void handleClearCopyCache(source.sourceId, source.title)}
+                        >
+                          清快取
+                        </button>
+                      </Show>
                       <Show when={totalSources() > 1}>
                         <button
                           type="button"
                           class="btn quiet btn-detach-source"
                           title="將此來源從作品獨立拆分"
+                          disabled={busyKey() !== null}
                           onClick={() => {
                             if (!confirm("確定要將此來源獨立拆分為單獨作品？")) return;
                             void actions.detachSource(source.sourceId).catch((err) => {
@@ -165,6 +278,40 @@ function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void })
                           }}
                         >
                           獨立成書
+                        </button>
+                      </Show>
+                      <Show
+                        when={confirmDeleteSourceId() === source.sourceId}
+                        fallback={
+                          <button
+                            type="button"
+                            class="btn quiet btn-delete-source"
+                            title="從書架刪除此來源紀錄（不影響遠端或原檔案）"
+                            disabled={busyKey() !== null}
+                            onClick={() => {
+                              setConfirmDeleteWork(false);
+                              setConfirmDeleteSourceId(source.sourceId);
+                            }}
+                          >
+                            刪除
+                          </button>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="btn primary btn-confirm-delete-source"
+                          disabled={busyKey() !== null}
+                          onClick={() => void handleDeleteSource(source.sourceId, source.title)}
+                        >
+                          確認刪除
+                        </button>
+                        <button
+                          type="button"
+                          class="btn quiet"
+                          disabled={busyKey() !== null}
+                          onClick={() => setConfirmDeleteSourceId(null)}
+                        >
+                          取消
                         </button>
                       </Show>
                     </div>

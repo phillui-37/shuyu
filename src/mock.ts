@@ -612,6 +612,9 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "set_book_cache_limit": return stage3.setBookCacheLimit(args.maxBytes ?? null, args.activeSourceId ?? null);
     case "clear_book_cache_entry": return stage3.clearBookCacheEntry(args.accountId, args.href, args.activeSourceId ?? null);
     case "clear_all_book_cache": return stage3.clearAllBookCache(args.activeSourceId ?? null);
+    case "clear_source_cache": return stage3.clearSourceCache(args.sourceId, args.activeSourceId ?? null);
+    case "delete_source": return stage3.deleteSource(args.sourceId, args.activeSourceId ?? null);
+    case "delete_work": return stage3.deleteWork(args.workId, args.activeSourceId ?? null);
     case "get_sync_state": return stage3.summary(args.targetId);
     case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
     case "set_sync_schema_version": return stage3.setSchemaVersion(args.schemaVersion, args.targetId ?? undefined);
@@ -726,8 +729,9 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       const binding = args.davBinding as DavBinding | undefined;
       const result = upsert(input);
       if (!binding) return result;
-      const source = allSources().find((item) => item.sourceId === input.sourceId
-        || (item.url === input.url && item.providerId === input.providerId));
+      const source = allSources().find((item) => item.sourceId === input.sourceId)
+        ?? allSources().find((item) => item.identityKey === input.identityKey && item.providerId === input.providerId)
+        ?? allSources().find((item) => item.url === input.url && item.providerId === input.providerId);
       if (!source) throw new Error("[notFound] 找不到來源。");
       Object.assign(source, { davAccountId: binding.accountId, davHref: binding.href, contentMissing: false });
       return clone(state.works);

@@ -641,3 +641,73 @@ test("WebDavScreen exposes cache storage controls, per-book clear, two-step clea
   assert.match(webdavSrc, /formatOversizedCacheWarning/u);
   assert.doesNotMatch(webdavSrc, /\b(?:window\.)?confirm\s*\(/u, "WebDavScreen should use inline confirmation instead of native confirm()");
 });
+
+test("shelf per-copy cache clear and record deletion IPC work cleanly and LibraryScreen exposes direct controls", async () => {
+  const accountId = "shelf-copy-books";
+  await ipc.saveWebdavConfig({ ...CONFIG, accountId, purpose: "books" });
+  await ipc.clearAllBookCache();
+  await ipc.setBookCacheLimit(null);
+
+  const dl = await ipc.cacheWebdavBook({ accountId, href: "coastal-night-train.epub", requestId: "sc1" });
+  const works1 = await ipc.upsertSourceAndPosition({
+    providerId: dl.inspection.providerId,
+    identityKey: "local-epub:shelf-copy-1",
+    title: "Shelf Copy One",
+    author: "Tester",
+    url: dl.cached.entry.path,
+    fileHash: dl.cached.entry.sha256,
+    fileSize: dl.cached.entry.size,
+    position: position(3),
+  }, { accountId, href: dl.cached.entry.href });
+  const work = works1.find((w) => w.title === "Shelf Copy One");
+  assert.ok(work);
+  const src1 = work.editions[0]!.sources[0]!;
+
+  // Add a second copy to the same work.
+  const works2 = await ipc.upsertSourceAndPosition({
+    targetWorkId: work.workId,
+    relation: "same-edition",
+    providerId: "local-txt",
+    identityKey: "local-txt:shelf-copy-2",
+    title: "Shelf Copy Two",
+    author: "Tester",
+    url: "/local/external-copy.txt",
+    fileHash: "c".repeat(64),
+    fileSize: 99,
+  });
+  const src2 = works2
+    .find((w) => w.workId === work.workId)!
+    .editions.flatMap((e) => e.sources)
+    .find((s) => s.title === "Shelf Copy Two");
+  assert.ok(src2);
+
+  // Per-copy cache clear flips only the cached copy to contentMissing=true and preserves its position.
+  const cleared = await ipc.clearSourceCache(src1.sourceId);
+  assert.equal(cleared.report.removedBlobs, 1);
+  assert.equal(cleared.report.status.totalBytes, 0);
+  const clearedSrc1 = sourceIn(cleared.works, src1.sourceId);
+  assert.equal(clearedSrc1.contentMissing, true);
+  assert.equal(clearedSrc1.position?.chapterId, "3");
+
+  // Re-cache src1, then delete src1 -> removes copy + cache blob, keeps work and src2.
+  await ipc.cacheWebdavBook({ accountId, href: "coastal-night-train.epub", requestId: "sc2", sourceId: src1.sourceId });
+  const afterDelSrc = await ipc.deleteSource(src1.sourceId);
+  assert.equal(afterDelSrc.report.removedBlobs, 1);
+  const survivingWork = afterDelSrc.works.find((w) => w.workId === work.workId);
+  assert.ok(survivingWork);
+  assert.equal(survivingWork.editions.flatMap((e) => e.sources).length, 1);
+
+  // Delete entire work -> removes work cleanly.
+  const afterDelWork = await ipc.deleteWork(work.workId);
+  assert.equal(afterDelWork.works.some((w) => w.workId === work.workId), false);
+
+  // Verify LibraryScreen exposes direct per-copy cache clear and inline two-step delete controls.
+  const librarySrc = fs.readFileSync(path.resolve("src/screens/LibraryScreen.tsx"), "utf8");
+  assert.match(librarySrc, /btn-clear-source-cache/u);
+  assert.match(librarySrc, /clearSourceCache/u);
+  assert.match(librarySrc, /btn-delete-source/u);
+  assert.match(librarySrc, /btn-confirm-delete-source/u);
+  assert.match(librarySrc, /deleteSource/u);
+  assert.match(librarySrc, /btn-delete-work/u);
+  assert.match(librarySrc, /deleteWork/u);
+});

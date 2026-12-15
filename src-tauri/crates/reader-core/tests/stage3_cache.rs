@@ -1691,3 +1691,148 @@ fn book_cache_clear_all_respects_protected_path_and_preserves_imported_books() {
     assert_eq!(rep2.status.total_bytes, 0);
     assert!(imported_file.is_file());
 }
+
+#[test]
+fn clear_source_and_delete_records_manage_cache_tombstones_and_protect_external_files() {
+    let tmp = tempdir().unwrap();
+    let external_dir = tmp.path().join("user-external");
+    let imported_dir = tmp.path().join("imported-books");
+    fs::create_dir_all(&external_dir).unwrap();
+    fs::create_dir_all(&imported_dir).unwrap();
+    let external_file = external_dir.join("keep-me.txt");
+    let imported_file = imported_dir.join("internal-copy.txt");
+    fs::write(&external_file, b"external user file must never be deleted").unwrap();
+    fs::write(&imported_file, b"app-copied imported file").unwrap();
+
+    let server = DavServer::new();
+    let dav_bytes = b"WebDAV cached copy content for shelf deletion tests.".to_vec();
+    server.state.lock().unwrap().files.insert("/dav/books/shelf.txt".into(), dav_bytes.clone());
+    let client = client(&server);
+    let db_path = tmp.path().join("shelf.db");
+    let mut store = ReaderStore::open(&db_path, None).unwrap();
+    let cache = BookCache::new(tmp.path()).unwrap();
+
+    let cached = cache.ensure_cached(&store, &client, "acct", "shelf.txt", None, None, Some(dav_bytes.len() as u64), false, |_, _| {}).unwrap();
+    let works = store.upsert_source_with_dav_binding(
+        reader_core::UpsertSourceInput {
+            source_id: Some("src-dav".into()),
+            target_work_id: None,
+            relation: None,
+            provider_id: "local-txt".into(),
+            identity_key: format!("local-txt:sha256:{}", &cached.entry.sha256[..24]),
+            title: "Shelf Work".into(),
+            author: "Author".into(),
+            url: cached.entry.path.to_string_lossy().into_owned(),
+            language: None,
+            series_name: Some("My Series".into()),
+            volume_number: Some("1".into()),
+            cover_data_url: None,
+            file_hash: Some(cached.entry.sha256.clone()),
+            file_size: Some(cached.entry.size),
+            edition_label: None,
+            detected_direction: None,
+            direction_pref: None,
+            page_turn_direction: None,
+            position: None,
+        },
+        Some(("acct", "shelf.txt")),
+    ).unwrap();
+    let work_id = works[0].work_id.clone();
+
+    // Add a second copy (app-imported file) to the same work.
+    store.upsert_source_and_position(reader_core::UpsertSourceInput {
+        source_id: Some("src-imported".into()),
+        target_work_id: Some(work_id.clone()),
+        relation: Some(reader_core::SourceRelation::SameEdition),
+        provider_id: "local-txt".into(),
+        identity_key: "local-txt:imported:1".into(),
+        title: "Shelf Work Imported".into(),
+        author: "Author".into(),
+        url: imported_file.to_string_lossy().into_owned(),
+        language: None,
+        series_name: None,
+        volume_number: None,
+        cover_data_url: None,
+        file_hash: Some("a".repeat(64)),
+        file_size: Some(24),
+        edition_label: None,
+        detected_direction: None,
+        direction_pref: None,
+        page_turn_direction: None,
+        position: None,
+    }).unwrap();
+
+    // Add a separate work pointing to an external user file.
+    let works_ext = store.upsert_source_and_position(reader_core::UpsertSourceInput {
+        source_id: Some("src-external".into()),
+        target_work_id: None,
+        relation: None,
+        provider_id: "local-txt".into(),
+        identity_key: "local-txt:external:1".into(),
+        title: "External Work".into(),
+        author: "Author".into(),
+        url: external_file.to_string_lossy().into_owned(),
+        language: None,
+        series_name: None,
+        volume_number: None,
+        cover_data_url: None,
+        file_hash: Some("b".repeat(64)),
+        file_size: Some(40),
+        edition_label: None,
+        detected_direction: None,
+        direction_pref: None,
+        page_turn_direction: None,
+        position: None,
+    }).unwrap();
+    let ext_work_id = works_ext.iter().find(|w| w.title == "External Work").unwrap().work_id.clone();
+
+    // 1. Per-copy clear_source on cached WebDAV copy removes blob and flips content_missing without touching external file.
+    let clear_dav = cache.clear_source(&store, "src-dav", &[]).unwrap();
+    assert_eq!(clear_dav.removed_entries, 1);
+    assert_eq!(clear_dav.removed_blobs, 1);
+    assert_eq!(clear_dav.affected_source_ids, vec!["src-dav".to_string()]);
+    assert!(!cached.entry.path.exists());
+    assert!(store.get_source("src-dav").unwrap().unwrap().content_missing);
+
+    // clear_source on an external local file is a safe no-op.
+    let clear_ext = cache.clear_source(&store, "src-external", &[]).unwrap();
+    assert_eq!(clear_ext.removed_entries, 0);
+    assert_eq!(clear_ext.removed_blobs, 0);
+    assert!(external_file.is_file());
+    assert!(!store.get_source("src-external").unwrap().unwrap().content_missing);
+
+    // 2. Re-cache src-dav, then delete_source("src-dav") -> cleans cache blob, keeps work & src-imported.
+    let recached = cache.ensure_cached(&store, &client, "acct", "shelf.txt", None, None, Some(dav_bytes.len() as u64), false, |_, _| {}).unwrap();
+    assert!(recached.entry.path.is_file());
+    let del_dav = store.delete_source("src-dav").unwrap();
+    assert_eq!(del_dav.deleted_source_ids, vec!["src-dav".to_string()]);
+    assert_eq!(del_dav.removed_dav_bindings, vec![("acct".to_string(), "shelf.txt".to_string())]);
+    let pruned = cache.clear_unreferenced_bindings(&store, &del_dav.removed_dav_bindings, &[]).unwrap();
+    assert_eq!(pruned.removed_blobs, 1);
+    assert!(!recached.entry.path.exists());
+    assert!(store.get_work(&work_id).unwrap().is_some());
+    assert!(imported_file.is_file());
+
+    // 3. Delete last remaining copy ("src-imported") -> removes work, deletes app-internal imported copy, writes tombstones.
+    let del_last = store.delete_source("src-imported").unwrap();
+    assert!(del_last.works.iter().all(|w| w.work_id != work_id));
+    assert!(!imported_file.exists());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let has_tomb = |kind: &str, id: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_entities WHERE entity_kind=?1 AND entity_id=?2)",
+            rusqlite::params![kind, id],
+            |r| r.get(0),
+        ).unwrap()
+    };
+    assert!(has_tomb("source", "src-dav"));
+    assert!(has_tomb("source", "src-imported"));
+    assert!(has_tomb("work", &work_id));
+
+    // 4. delete_work on external work deletes DB record + tombstones, NEVER deletes user's external file.
+    let del_ext = store.delete_work(&ext_work_id).unwrap();
+    assert!(del_ext.works.is_empty());
+    assert!(has_tomb("work", &ext_work_id));
+    assert!(has_tomb("source", "src-external"));
+    assert!(external_file.is_file());
+}

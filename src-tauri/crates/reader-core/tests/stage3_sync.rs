@@ -1490,3 +1490,55 @@ fn shelf_tags_sync_across_directory_and_webdav_carry_series_renames_and_survive_
     run_pair(&dav_progress, &dav_tags);
     assert!(server.state.lock().unwrap().files.contains_key("/dav/.shuyu/shelf-tags/tags-v1.json"));
 }
+
+#[test]
+fn deleting_source_and_work_propagates_across_two_synced_devices() {
+    let dir = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:delete-sync", dir.path());
+    let mut a = ReaderStore::open(std::path::Path::new(":memory:"), None).unwrap();
+    let b = ReaderStore::open(std::path::Path::new(":memory:"), None).unwrap();
+
+    // Seed a 2-source work (w1) and a 1-source work (w2) on Device A, then sync both to Device B.
+    let w1 = a.upsert_source_and_position(UpsertSourceInput {
+        source_id: Some("s-del-1".into()), target_work_id: None, relation: None,
+        provider_id: "local-txt".into(), identity_key: "id:del-1".into(),
+        title: "Multi Copy Book".into(), author: "Author".into(), url: "/a/1.txt".into(),
+        language: None, series_name: None, volume_number: None, cover_data_url: None,
+        file_hash: Some("1".repeat(64)), file_size: Some(10), edition_label: None,
+        detected_direction: None, direction_pref: None, page_turn_direction: None, position: None,
+    }).unwrap()[0].work_id.clone();
+    a.upsert_source_and_position(UpsertSourceInput {
+        source_id: Some("s-del-2".into()), target_work_id: Some(w1.clone()),
+        relation: Some(SourceRelation::SameEdition),
+        provider_id: "local-txt".into(), identity_key: "id:del-2".into(),
+        title: "Multi Copy Book (Alt)".into(), author: "Author".into(), url: "/a/2.txt".into(),
+        language: None, series_name: None, volume_number: None, cover_data_url: None,
+        file_hash: Some("2".repeat(64)), file_size: Some(10), edition_label: None,
+        detected_direction: None, direction_pref: None, page_turn_direction: None, position: None,
+    }).unwrap();
+    let w2 = a.upsert_source_and_position(UpsertSourceInput {
+        source_id: Some("s-del-3".into()), target_work_id: None, relation: None,
+        provider_id: "local-txt".into(), identity_key: "id:del-3".into(),
+        title: "Whole Work To Delete".into(), author: "Author".into(), url: "/a/3.txt".into(),
+        language: None, series_name: None, volume_number: None, cover_data_url: None,
+        file_hash: Some("3".repeat(64)), file_size: Some(10), edition_label: None,
+        detected_direction: None, direction_pref: None, page_turn_direction: None, position: None,
+    }).unwrap().into_iter().find(|w| w.work_id != w1).unwrap().work_id;
+
+    assert_eq!(sync_with_adapter(&a, &adapter, adapter.target_id()).unwrap().status, "synced");
+    assert_eq!(sync_with_adapter(&b, &adapter, adapter.target_id()).unwrap().status, "synced");
+    assert_eq!(b.list_works().unwrap().len(), 2);
+
+    // Delete single copy s-del-1 and entire work w2 on Device A -> sync to Device B.
+    a.delete_source("s-del-1").unwrap();
+    a.delete_work(&w2).unwrap();
+    assert_eq!(sync_with_adapter(&a, &adapter, adapter.target_id()).unwrap().status, "synced");
+    assert_eq!(sync_with_adapter(&b, &adapter, adapter.target_id()).unwrap().status, "synced");
+
+    let b_works = b.list_works().unwrap();
+    assert_eq!(b_works.len(), 1);
+    assert_eq!(b_works[0].work_id, w1);
+    assert!(b.get_source("s-del-1").unwrap().is_none());
+    assert!(b.get_source("s-del-2").unwrap().is_some());
+    assert!(b.get_work(&w2).unwrap().is_none());
+}
