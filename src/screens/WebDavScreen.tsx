@@ -4,10 +4,10 @@ import {
   ensurePdfCoverThumbnailForSource,
   workCoverSrc,
 } from "../coverThumbnail";
-import { createEffect, createMemo, createSignal, createStore, flush, For, onCleanup, Show, useContext } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, flush, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { BookCacheProgress } from "../components/BookCacheProgress";
 import { ipc, type DavAccountPublic, type DavDirectoryEntry, type DavPreset, type SaveDavAccountInput } from "../ipc";
-import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, NEXTCLOUD_URL_PLACEHOLDER, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
+import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, formatCacheBytes, formatOversizedCacheWarning, NEXTCLOUD_URL_PLACEHOLDER, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
 import { AppStoreContext } from "../state/appStore";
 import { buildImportedSourceMap, filterSortDavEntries, isSupportedBookEntry, normalizeDavDirHref, normalizeDavHref, selectableHrefs, shouldCancelLongPress, toggleHrefSelection, type DavFormatFilter, type DavLocalFilter, type DavSort } from "../webdav-helpers";
 
@@ -28,6 +28,16 @@ function accountFields(account?: DavAccountPublic): SaveDavAccountInput {
 
 const OLD_CACHE_NOTICE = "已保留可閱讀的舊快取。";
 const BOOK_EXTENSION = /\.(epub|pdf|txt)$/iu;
+const MB = 1024 * 1024;
+const CACHE_LIMIT_PRESETS: ReadonlyArray<{ value: string; label: string; bytes: number | null }> = [
+  { value: "", label: "不限", bytes: null },
+  { value: String(256 * MB), label: "256 MB", bytes: 256 * MB },
+  { value: String(512 * MB), label: "512 MB", bytes: 512 * MB },
+  { value: String(1024 * MB), label: "1 GB", bytes: 1024 * MB },
+  { value: String(2048 * MB), label: "2 GB", bytes: 2048 * MB },
+  { value: String(5120 * MB), label: "5 GB", bytes: 5120 * MB },
+];
+const MIN_CUSTOM_CACHE_MB = 10;
 function pathLabel(segment: string) {
   try { return decodeURIComponent(segment); } catch { return segment; }
 }
@@ -67,8 +77,16 @@ export function WebDavScreen() {
   const [accountError, setAccountError] = createSignal("");
   const [listingError, setListingError] = createSignal("");
   const [downloadError, setDownloadError] = createSignal("");
+  const [downloadWarning, setDownloadWarning] = createSignal("");
   const [downloadNotice, setDownloadNotice] = createSignal("");
   const [downloadBusy, setDownloadBusy] = createSignal(false);
+  const [cacheBusy, setCacheBusy] = createSignal(false);
+  const [confirmClearAll, setConfirmClearAll] = createSignal(false);
+  const [limitPreset, setLimitPreset] = createSignal("");
+  const [customLimitMb, setCustomLimitMb] = createSignal("512");
+  const [cacheMessage, setCacheMessage] = createSignal("");
+  const [cacheWarning, setCacheWarning] = createSignal("");
+  const [cacheError, setCacheError] = createSignal("");
   type Attempt = { entry: DavDirectoryEntry; action: "import" | "refresh" | "read"; sourceId?: string | null };
   type DavRequest = Omit<CacheWebDavBookInput, "requestId">;
   type PendingRecovery = { input: DavRequest; preview: RecoveryPreview };
@@ -96,6 +114,10 @@ export function WebDavScreen() {
   const connectionTest = createOperationScope();
   const downloads = createOperationScope();
   const batchOperation = createOperationScope();
+  const cacheOperation = createOperationScope();
+  onSettled(() => {
+    void actions.refreshBookCacheStatus().catch(() => undefined);
+  });
   onCleanup(() => {
     clearTimeout(holdTimer);
     clearTimeout(suppressTimer);
@@ -104,7 +126,145 @@ export function WebDavScreen() {
     connectionTest.dispose();
     downloads.dispose();
     batchOperation.dispose();
+    cacheOperation.dispose();
   });
+
+  createEffect(
+    () => state.bookCacheStatus?.maxBytes ?? null,
+    (maxBytes) => {
+      if (maxBytes == null) {
+        setLimitPreset("");
+        return;
+      }
+      const matched = CACHE_LIMIT_PRESETS.find((item) => item.bytes === maxBytes);
+      if (matched) {
+        setLimitPreset(matched.value);
+      } else {
+        setLimitPreset("custom");
+        setCustomLimitMb(String(Math.max(MIN_CUSTOM_CACHE_MB, Math.round(maxBytes / MB))));
+      }
+    },
+  );
+
+  async function refreshDisplayedCacheFlags(accountId: string) {
+    try {
+      const snapshot = await ipc.getCachedWebdavDirectory(accountId, href());
+      if (!snapshot || selectedAccount()?.accountId !== accountId) return;
+      const byHref = new Map(snapshot.entries.map((item) => [item.href, item]));
+      setEntries((items) => items.map((item) => {
+        if (item.isCollection) return item;
+        const fresh = byHref.get(item.href);
+        if (!fresh) return item;
+        return { ...item, cached: fresh.cached, stale: fresh.stale, cachedAt: fresh.cachedAt, localSha256: fresh.localSha256 };
+      }));
+    } catch {
+      // Directory snapshot is optional; leave current entries intact if absent.
+    }
+  }
+
+  async function applyCacheLimit() {
+    if (cacheBusy() || downloadBusy()) return;
+    let nextBytes: number | null = null;
+    if (limitPreset() === "custom") {
+      const mb = Number(customLimitMb().trim());
+      if (!Number.isFinite(mb) || mb < MIN_CUSTOM_CACHE_MB) {
+        setCacheError(`自訂容量上限須至少 ${MIN_CUSTOM_CACHE_MB} MB。`);
+        return;
+      }
+      nextBytes = Math.round(mb * MB);
+    } else if (limitPreset()) {
+      nextBytes = Number(limitPreset());
+    }
+    const isCurrent = cacheOperation.begin();
+    setCacheBusy(true);
+    setCacheError("");
+    setCacheWarning("");
+    setCacheMessage("");
+    setConfirmClearAll(false);
+    try {
+      const result = await actions.setBookCacheLimit(nextBytes);
+      if (!isCurrent()) return;
+      const { report } = result;
+      if (report.removedBlobs > 0) {
+        const accountId = selectedAccount()?.accountId;
+        if (accountId) await refreshDisplayedCacheFlags(accountId);
+        if (!isCurrent()) return;
+      }
+      const limitLabel = report.status.maxBytes != null ? formatCacheBytes(report.status.maxBytes) : "不限";
+      setCacheMessage(
+        report.removedBlobs > 0
+          ? `已套用容量上限（${limitLabel}），並自動清除 ${report.removedBlobs} 個最舊快取（釋放 ${formatCacheBytes(report.freedBytes)}）。`
+          : `已套用快取容量上限（${limitLabel}）。`,
+      );
+      if (report.exceedsLimit && report.status.maxBytes != null) {
+        setCacheWarning(`目前剩餘快取（${formatCacheBytes(report.status.totalBytes)}）仍超過上限（${formatCacheBytes(report.status.maxBytes)}），因有單本或開啟中書檔大於上限而暫時保留。`);
+      }
+    } catch (error) {
+      if (isCurrent()) setCacheError(String(error));
+    } finally {
+      if (isCurrent()) setCacheBusy(false);
+    }
+  }
+
+  async function clearAllCache() {
+    if (cacheBusy() || downloadBusy()) return;
+    const isCurrent = cacheOperation.begin();
+    setCacheBusy(true);
+    setCacheError("");
+    setCacheWarning("");
+    setCacheMessage("");
+    setConfirmClearAll(false);
+    try {
+      const result = await actions.clearAllBookCache();
+      if (!isCurrent()) return;
+      const { report } = result;
+      setEntries((items) => items.map((item) => item.isCollection
+        ? item
+        : { ...item, cached: false, stale: false, cachedAt: null, localSha256: null }));
+      const accountId = selectedAccount()?.accountId;
+      if (accountId && report.status.blobCount > 0) {
+        await refreshDisplayedCacheFlags(accountId);
+        if (!isCurrent()) return;
+      }
+      setCacheMessage(
+        report.removedEntries > 0 || report.removedBlobs > 0
+          ? `已清除 ${report.removedBlobs} 個快取書檔（釋放 ${formatCacheBytes(report.freedBytes)}），書架紀錄與閱讀進度已保留。`
+          : "目前沒有可清除的快取書檔。",
+      );
+    } catch (error) {
+      if (isCurrent()) setCacheError(String(error));
+    } finally {
+      if (isCurrent()) setCacheBusy(false);
+    }
+  }
+
+  async function clearSingleCache(entry: DavDirectoryEntry) {
+    const accountId = selectedAccount()?.accountId;
+    if (!accountId || cacheBusy() || downloadBusy()) return;
+    const isCurrent = cacheOperation.begin(() => selectedAccount()?.accountId === accountId);
+    setCacheBusy(true);
+    setCacheError("");
+    setCacheWarning("");
+    setCacheMessage("");
+    setConfirmClearAll(false);
+    try {
+      const result = await actions.clearBookCacheEntry(accountId, entry.href);
+      if (!isCurrent()) return;
+      const { report } = result;
+      setEntries((items) => items.map((item) => item.href === entry.href
+        ? { ...item, cached: false, stale: false, cachedAt: null, localSha256: null }
+        : item));
+      setCacheMessage(
+        report.removedBlobs > 0
+          ? `已清除《${entry.displayName}》的本機快取（釋放 ${formatCacheBytes(report.freedBytes)}）。`
+          : `已移除《${entry.displayName}》的快取紀錄。`,
+      );
+    } catch (error) {
+      if (isCurrent()) setCacheError(String(error));
+    } finally {
+      if (isCurrent()) setCacheBusy(false);
+    }
+  }
 
   async function browse(accountId: string, directory: string) {
     const isCurrent = browsing.begin(() => selectedAccount()?.accountId === accountId);
@@ -174,6 +334,7 @@ export function WebDavScreen() {
       setLoading(false);
       setListingError("");
       setDownloadError("");
+      setDownloadWarning("");
       setDownloadNotice("");
       setAttempt(null);
       browsedAccountId = "";
@@ -255,7 +416,9 @@ export function WebDavScreen() {
     setAttempt({ entry, action, sourceId: targetSourceId });
     setDownloadBusy(true);
     setDownloadError("");
+    setDownloadWarning("");
     setDownloadNotice("");
+    setCacheWarning("");
     try {
       const base: DavRequest = {
         accountId: account.accountId, href: entry.href, sourceId: targetSourceId,
@@ -271,18 +434,34 @@ export function WebDavScreen() {
         const local = result.cached.entry;
         setEntries((values) => values.map((item) => item.href === entry.href
           ? applyDavCacheResult(item, local) : item));
+        const prune = result.cachePrune;
+        let oversizeMsg = "";
+        if (prune?.exceedsLimit && prune.status.maxBytes != null) {
+          oversizeMsg = formatOversizedCacheWarning(local.size, prune.status.maxBytes, prune.removedBlobs);
+          setDownloadWarning(oversizeMsg);
+          setCacheWarning(oversizeMsg);
+        } else if (prune && prune.removedBlobs > 0) {
+          setDownloadNotice(`已依容量上限自動清除 ${prune.removedBlobs} 個最舊快取（釋放 ${formatCacheBytes(prune.freedBytes)}）。`);
+        }
+        if (prune && prune.removedBlobs > 0) {
+          void refreshDisplayedCacheFlags(account.accountId);
+        }
         if (local.stale) setDownloadNotice(action === "read" ? OFFLINE_BOOK_NOTICE : OLD_CACHE_NOTICE);
-        return local;
+        return { local, oversizeMsg };
       };
-      const local = recordCache(response);
+      const { local, oversizeMsg } = recordCache(response);
       if (input.sourceId) {
         if (response.confirmationRequired) {
           setPending({ input, preview: response });
           return;
         }
         setPending(null);
-        if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+        if (oversizeMsg) actions.setNotice(oversizeMsg);
+        else if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
         await actions.openBoundBook(input.sourceId, response);
+        if (oversizeMsg) {
+          actions.pushReaderReminder({ group: "cache", text: "此書檔超過快取上限，已暫時保留", tone: "warn" });
+        }
         return;
       }
       if (action === "refresh") {
@@ -295,8 +474,12 @@ export function WebDavScreen() {
           const match = state.boot.works.flatMap((work) => work.editions.flatMap((edition) => edition.sources))
             .find((source) => source.sourceId === exact[0].sourceId);
           if (match && !match.contentMissing && match.url === local.path) {
-            if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+            if (oversizeMsg) actions.setNotice(oversizeMsg);
+            else if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
             await actions.openLocalReaderForSource(match);
+            if (oversizeMsg) {
+              actions.pushReaderReminder({ group: "cache", text: "此書檔超過快取上限，已暫時保留", tone: "warn" });
+            }
             return;
           }
           if (match) {
@@ -304,13 +487,18 @@ export function WebDavScreen() {
             const linked = await actions.cacheBook(linkInput);
             if (linked.works) actions.updateWorks(linked.works);
             if (!stillHere()) return;
-            const linkedCache = recordCache(linked);
+            const { local: linkedCache, oversizeMsg: linkedOversize } = recordCache(linked);
             if (linked.confirmationRequired) {
               setPending({ input: linkInput, preview: linked });
               return;
             }
-            if (linkedCache.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+            const effectiveOversize = linkedOversize || oversizeMsg;
+            if (effectiveOversize) actions.setNotice(effectiveOversize);
+            else if (linkedCache.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
             await actions.openBoundBook(match.sourceId, linked);
+            if (effectiveOversize) {
+              actions.pushReaderReminder({ group: "cache", text: "此書檔超過快取上限，已暫時保留", tone: "warn" });
+            }
             return;
           }
         }
@@ -333,12 +521,17 @@ export function WebDavScreen() {
           if (book.format === "pdf" && pair && !workCoverSrc(pair.work)) {
             void ensurePdfCoverThumbnailForSource(pair.item.sourceId, pair.work.workId, actions.updateWorks);
           }
-          if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+          if (oversizeMsg) actions.setNotice(oversizeMsg);
+          else if (local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
           await actions.completeLocalImport(works, pair?.item ?? null, title);
+          if (oversizeMsg) {
+            actions.pushReaderReminder({ group: "cache", text: "此書檔超過快取上限，已暫時保留", tone: "warn" });
+          }
           return;
         }
       }
-      if (action === "read" && local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+      if (oversizeMsg) actions.setNotice(oversizeMsg);
+      else if (action === "read" && local.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
       actions.inspectCachedBook(response);
     } catch (error) {
       if (stillHere()) setDownloadError(String(error));
@@ -509,6 +702,103 @@ export function WebDavScreen() {
         <Show when={accountError()}><p class="alert" role="alert">{accountError()}</p></Show>
       </section>
 
+      <section class="panel" aria-label="本機書檔快取">
+        <div class="heading cache-summary-row">
+          <h2 class="serif">本機書檔快取</h2>
+          <small class="meta">
+            已使用 {formatCacheBytes(state.bookCacheStatus?.totalBytes ?? 0)}
+            {" / "}
+            {state.bookCacheStatus?.maxBytes != null ? formatCacheBytes(state.bookCacheStatus.maxBytes) : "不限"}
+          </small>
+        </div>
+        <p class="meta">
+          目前快取 {state.bookCacheStatus?.blobCount ?? 0} 個書檔（{state.bookCacheStatus?.entryCount ?? 0} 筆紀錄），超過上限時會自動淘汰最久未閱讀的快取檔案。清除快取會保留書架紀錄、封面與閱讀進度，不會影響本機匯入書籍。
+        </p>
+        <Show when={state.bookCacheStatus && state.bookCacheStatus.maxBytes != null && state.bookCacheStatus.totalBytes > state.bookCacheStatus.maxBytes}>
+          <p class="alert" role="alert">
+            目前快取大小（{formatCacheBytes(state.bookCacheStatus!.totalBytes)}）超過設定上限（{formatCacheBytes(state.bookCacheStatus!.maxBytes!)}），因單本或開啟中書檔大於上限而暫時保留。
+          </p>
+        </Show>
+        <div class="cache-limit-row">
+          <label>
+            快取容量上限
+            <select
+              id="sel-cache-limit"
+              value={limitPreset()}
+              disabled={cacheBusy() || downloadBusy()}
+              onChange={(event) => {
+                setLimitPreset(event.currentTarget.value);
+                setCacheError("");
+              }}
+            >
+              <For each={CACHE_LIMIT_PRESETS}>
+                {(preset) => <option value={preset.value}>{preset.label}</option>}
+              </For>
+              <option value="custom">自訂（MB）</option>
+            </select>
+          </label>
+          <Show when={limitPreset() === "custom"}>
+            <label>
+              自訂上限（MB）
+              <input
+                id="input-cache-limit-mb"
+                type="number"
+                min={MIN_CUSTOM_CACHE_MB}
+                step="1"
+                value={customLimitMb()}
+                disabled={cacheBusy() || downloadBusy()}
+                onInput={(event) => setCustomLimitMb(event.currentTarget.value)}
+              />
+            </label>
+          </Show>
+          <button
+            id="btn-apply-cache-limit"
+            type="button"
+            class="btn"
+            disabled={cacheBusy() || downloadBusy()}
+            onClick={() => void applyCacheLimit()}
+          >
+            套用上限
+          </button>
+        </div>
+        <div class="row-actions">
+          <Show when={!confirmClearAll()} fallback={
+            <>
+              <button
+                id="btn-confirm-clear-all-cache"
+                type="button"
+                class="btn primary"
+                disabled={cacheBusy() || downloadBusy()}
+                onClick={() => void clearAllCache()}
+              >
+                確認清除全部快取
+              </button>
+              <button
+                type="button"
+                class="btn quiet"
+                disabled={cacheBusy()}
+                onClick={() => setConfirmClearAll(false)}
+              >
+                取消
+              </button>
+            </>
+          }>
+            <button
+              id="btn-clear-all-cache"
+              type="button"
+              class="btn quiet"
+              disabled={cacheBusy() || downloadBusy() || (state.bookCacheStatus?.blobCount ?? 0) === 0}
+              onClick={() => setConfirmClearAll(true)}
+            >
+              清除全部快取
+            </button>
+          </Show>
+        </div>
+        <Show when={cacheMessage()}><p role="status">{cacheMessage()}</p></Show>
+        <Show when={cacheWarning()}><p class="alert" role="alert">{cacheWarning()}</p></Show>
+        <Show when={cacheError()}><p class="alert" role="alert">{cacheError()}</p></Show>
+      </section>
+
       <Show when={selectedAccount()}>
         {(account) => (
           <section aria-label="遠端書檔">
@@ -588,7 +878,8 @@ export function WebDavScreen() {
                           }>
                             <button type="button" class="btn" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "import", undefined, importedByHref().get(normalizeDavHref(entry.href))?.sourceId); }}>快取並匯入</button>
                             <Show when={entry.cached}>
-                              <button type="button" class="btn quiet" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "refresh"); }}>更新快取</button>
+                              <button type="button" class="btn quiet" disabled={(loading() && !entries().length) || downloadBusy() || cacheBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "refresh"); }}>更新快取</button>
+                              <button type="button" class="btn quiet" disabled={(loading() && !entries().length) || downloadBusy() || cacheBusy()} onClick={(event) => { event.stopPropagation(); void clearSingleCache(entry); }}>清除快取</button>
                             </Show>
                             <button type="button" class="btn quiet" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "read", undefined, importedByHref().get(normalizeDavHref(entry.href))?.sourceId); }}>直接閱讀</button>
                           </Show>
@@ -597,6 +888,7 @@ export function WebDavScreen() {
                           <div class="dav-transfer">
                             <BookCacheProgress progress={state.cacheProgress} />
                             <Show when={downloadNotice()}><p role="status">{downloadNotice()}</p></Show>
+                            <Show when={downloadWarning()}><p class="alert" role="alert">{downloadWarning()}</p></Show>
                             <Show when={downloadError()}><p class="alert" role="alert">{downloadError()}</p></Show>
                             <Show when={downloadError() || state.cacheProgress?.state === "stale"}>
                               <button type="button" class="btn" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, attempt()?.action ?? "import", undefined, attempt()?.sourceId ?? undefined); }}>重試</button>

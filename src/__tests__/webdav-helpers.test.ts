@@ -620,7 +620,12 @@ test("same-directory refresh marks retained entries as cached until live listing
     setSelectedHrefs: noop,
     setListingError: noop,
     setDownloadError: noop,
+    setDownloadWarning: noop,
     setDownloadNotice: noop,
+    setCacheWarning: noop,
+    refreshDisplayedCacheFlags: noop,
+    formatOversizedCacheWarning: () => "",
+    formatCacheBytes: () => "",
     setAttempt: noop,
     state: { screen: "webdav", bindSourceId: null },
     ipc: {

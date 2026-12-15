@@ -628,3 +628,16 @@ test("book cache IPC tracks usage, enforces LRU capacity, warns on oversized sin
   assert.equal(clearedAll.report.removedBlobs, 1);
   assert.equal(clearedAll.report.status.totalBytes, 0);
 });
+
+test("WebDavScreen exposes cache storage controls, per-book clear, two-step clear all, and oversize warnings", () => {
+  const webdavSrc = fs.readFileSync(path.resolve("src/screens/WebDavScreen.tsx"), "utf8");
+  assert.match(webdavSrc, /aria-label="本機書檔快取"/u);
+  assert.match(webdavSrc, /id="sel-cache-limit"/u);
+  assert.match(webdavSrc, /id="input-cache-limit-mb"/u);
+  assert.match(webdavSrc, /id="btn-apply-cache-limit"/u);
+  assert.match(webdavSrc, /id="btn-clear-all-cache"/u);
+  assert.match(webdavSrc, /id="btn-confirm-clear-all-cache"/u);
+  assert.match(webdavSrc, /clearBookCacheEntry/u);
+  assert.match(webdavSrc, /formatOversizedCacheWarning/u);
+  assert.doesNotMatch(webdavSrc, /\b(?:window\.)?confirm\s*\(/u, "WebDavScreen should use inline confirmation instead of native confirm()");
+});
