@@ -1042,6 +1042,9 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
     ).unwrap().unwrap();
     assert_eq!(mat_a.source_id, src_a.source_id);
     assert_eq!(mat_a.dav_etag, None);
+    use reader_core::types::ShelfTagScope::Volume;
+    store.set_shelf_tags(&src_a.work_id, Volume, &["A".into()]).unwrap();
+    store.set_shelf_tags(&src_b.work_id, Volume, &["A".into(), "B".into()]).unwrap();
 
     // Materializing placeholder B with the identical file_hash deduplicates into A,
     // removes B's redundant work/edition/source (including any existing managed cover on B's work),
@@ -1057,6 +1060,7 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
         &src_b.source_id, &same_inspection, None, Some(&src_b), true,
     ).unwrap().unwrap();
     assert_eq!(mat_b.source_id, src_a.source_id);
+    assert_eq!(store.get_work(&src_a.work_id).unwrap().unwrap().volume_tags, ["A", "B"]);
     assert!(mat_b.dav_aliases.iter().any(|alias| alias.account_id == "a" && alias.href == "novels/b.epub"));
     assert!(!store.import_dav_metadata_record("a", "novels/a.epub", "a.epub", Some(100), None, Some(generation), None).unwrap());
     assert!(!store.import_dav_metadata_record("a", "novels/b.epub", "b.epub", Some(100), None, Some(generation), None).unwrap());

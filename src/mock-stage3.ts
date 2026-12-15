@@ -1,4 +1,5 @@
 import { buildNextcloudDavUrl, manualChecksWebdavHref, MANUAL_CHECKS_FILENAME, MANUAL_CHECKS_SUBDIR, validateCustomDavUrl } from "./stage3-helpers.ts";
+import { normalizeShelfTags } from "./shelfTags.ts";
 import type {
   BookCacheProgress, CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
   ConflictChoice, DavAccountPublic, DavAccountPurpose, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
@@ -54,6 +55,21 @@ function addSourceAlias(target: SourceRecord, accountId: string, href: string) {
   }
 }
 
+export function removeMockSource(works: WorkSummary[], source: SourceRecord, destination?: WorkSummary) {
+  const index = works.findIndex((work) => work.workId === source.workId);
+  if (index < 0) return;
+  const work = works[index];
+  for (const edition of work.editions) {
+    edition.sources = edition.sources.filter((item) => item.sourceId !== source.sourceId);
+  }
+  work.editions = work.editions.filter((edition) => edition.sources.length);
+  if (work.editions.length) return;
+  if (destination && work.volumeTags?.length) {
+    destination.volumeTags = normalizeShelfTags([...(destination.volumeTags ?? []), ...work.volumeTags]);
+  }
+  works.splice(index, 1);
+}
+
 export function deduplicateMockPlaceholder(
   works: WorkSummary[],
   source: SourceRecord,
@@ -93,15 +109,7 @@ export function deduplicateMockPlaceholder(
       davEtag: null,
     });
   }
-  const workIndex = works.findIndex((work) => work.workId === source.workId);
-  if (workIndex >= 0) {
-    const work = works[workIndex];
-    for (let ei = work.editions.length - 1; ei >= 0; ei -= 1) {
-      work.editions[ei].sources = work.editions[ei].sources.filter((item) => item.sourceId !== source.sourceId);
-      if (work.editions[ei].sources.length === 0) work.editions.splice(ei, 1);
-    }
-    if (work.editions.length === 0) works.splice(workIndex, 1);
-  }
+  removeMockSource(works, source, works.find((work) => work.workId === duplicate.workId));
   return duplicate;
 }
 

@@ -309,6 +309,51 @@ fn test_store_crud_and_invariants() {
 }
 
 #[test]
+fn shelf_tags_follow_the_series_name_and_the_individual_work() {
+    use ShelfTagScope::Volume;
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("shelf.db");
+    let mut store = ReaderStore::open(&path, None).unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "INSERT INTO works(work_id,title,series_name,created_at,updated_at) VALUES
+            ('a','First','　旅途 ',1,1), ('b','Second','旅途',2,2), ('c','Single',NULL,3,3);"
+    ).unwrap();
+
+    let before = store.list_works().unwrap();
+    assert!(before.iter().all(|w| w.series_tags.is_empty() && w.volume_tags.is_empty()));
+    let series: ShelfTagScope = serde_json::from_value(serde_json::json!({"series": "旅途"})).unwrap();
+    store.set_shelf_tags("a", series.clone(), &[" 風景 ".into(), "".into(), "風景".into()]).unwrap();
+    let tagged = store.set_shelf_tags("b", Volume, &["重讀".into()]).unwrap();
+    assert!(tagged.iter().map(|w| &w.work_id).eq(before.iter().map(|w| &w.work_id)));
+    let first = tagged.iter().find(|w| w.work_id == "a").unwrap();
+    assert_eq!(first.series_tags, ["風景"]);
+    assert!(first.volume_tags.is_empty());
+    assert!(tagged.iter().find(|w| w.work_id == "c").unwrap().series_tags.is_empty());
+    assert!(store.set_shelf_tags("c", series.clone(), &["無系列".into()]).is_err());
+    assert!(store.set_shelf_tags("missing", Volume, &[]).is_err());
+
+    drop(store);
+    let mut store = ReaderStore::open(&path, None).unwrap();
+    let second = store.get_work("b").unwrap().unwrap();
+    let payload = serde_json::to_value(second).unwrap();
+    assert_eq!(payload["seriesTags"], serde_json::json!(["風景"]));
+    assert_eq!(payload["volumeTags"], serde_json::json!(["重讀"]));
+    store.set_shelf_tags("b", series.clone(), &["旅行".into(), "散文".into()]).unwrap();
+    store.update_work_details("b", "Second", "", "新系列", "2", None).unwrap();
+    assert!(store.set_shelf_tags("b", series.clone(), &["stale".into()]).is_err());
+    store.update_work_details("c", "Single", "", "旅途", "3", None).unwrap();
+    assert_eq!(store.get_work("c").unwrap().unwrap().series_tags, ["旅行", "散文"]);
+    let moved = store.get_work("b").unwrap().unwrap();
+    assert!(moved.series_tags.is_empty());
+    assert_eq!(moved.volume_tags, ["重讀"]);
+    store.set_shelf_tags("b", Volume, &["已讀".into()]).unwrap();
+    assert_eq!(store.get_work("b").unwrap().unwrap().volume_tags, ["已讀"]);
+    store.set_shelf_tags("c", series, &[]).unwrap();
+    let cleared = store.set_shelf_tags("b", Volume, &[" ".into()]).unwrap();
+    assert!(cleared.iter().all(|w| w.series_tags.is_empty() && w.volume_tags.is_empty()));
+}
+
+#[test]
 fn test_script_builders() {
     let probe_js = build_probe_js(None, "bilinovel");
     assert!(probe_js.contains("PROVIDER_ID = \"bilinovel\""));

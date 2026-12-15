@@ -19,7 +19,7 @@ use crate::types::{
     BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, DavSourceAlias, EditionSummary,
     PositionPrecision, PageTurnDirection, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
     SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
-    ReaderSettings, WorkSummary,
+    ReaderSettings, ShelfTagScope, WorkSummary,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -35,6 +35,18 @@ CREATE TABLE IF NOT EXISTS works (
     cover_path TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_tags (
+    work_id TEXT NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (work_id, tag)
+);
+
+CREATE TABLE IF NOT EXISTS series_tags (
+    series_name TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (series_name, tag)
 );
 
 CREATE TABLE IF NOT EXISTS editions (
@@ -1209,6 +1221,16 @@ impl ReaderStore {
         }))
     }
 
+    fn load_tags(&self, sql: &str) -> Result<HashMap<String, Vec<String>>, CoreError> {
+        let mut tags = HashMap::<String, Vec<String>>::new();
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            tags.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        Ok(tags)
+    }
+
     pub fn list_works(&self) -> Result<Vec<WorkSummary>, CoreError> {
         let mut pos_stmt = self.conn.prepare(
             "SELECT source_id, chapter_id, chapter_title, url, paragraph_index, char_offset,
@@ -1418,6 +1440,8 @@ impl ReaderStore {
                 });
         }
 
+        let mut work_tags = self.load_tags("SELECT work_id, tag FROM work_tags ORDER BY rowid")?;
+        let series_tags = self.load_tags("SELECT series_name, tag FROM series_tags ORDER BY rowid")?;
         let mut work_stmt = self.conn.prepare(
             "SELECT work_id, title, author, status, last_read_source_id, last_read_at,
                     series_name, volume_number, cover_path, cover_sha256, cover_mime
@@ -1481,6 +1505,9 @@ impl ReaderStore {
             };
             let cover_sha256 = cover_sha256.filter(|value| is_valid_sha256_hex(value));
             works.push(WorkSummary {
+                volume_tags: work_tags.remove(&work_id).unwrap_or_default(),
+                series_tags: series_name.as_deref()
+                    .and_then(|name| series_tags.get(name.trim())).cloned().unwrap_or_default(),
                 work_id,
                 title,
                 author,
@@ -1528,6 +1555,39 @@ impl ReaderStore {
         if changed == 0 {
             return Err(CoreError::NotFound(format!("work '{work_id}'")));
         }
+        self.list_works()
+    }
+
+    pub fn set_shelf_tags(
+        &mut self,
+        work_id: &str,
+        scope: ShelfTagScope,
+        tags: &[String],
+    ) -> Result<Vec<WorkSummary>, CoreError> {
+        let tx = self.conn.transaction()?;
+        let series: Option<String> = tx.query_row(
+            "SELECT series_name FROM works WHERE work_id = ?1",
+            [work_id],
+            |row| row.get(0),
+        ).optional()?.ok_or_else(|| CoreError::NotFound(format!("work '{work_id}'")))?;
+        let (key, delete, insert) = match scope {
+            ShelfTagScope::Series(expected) => (
+                series.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s == expected.trim())
+                    .ok_or_else(|| CoreError::NotFound("series".into()))?,
+                "DELETE FROM series_tags WHERE series_name = ?1",
+                "INSERT OR IGNORE INTO series_tags(series_name, tag) VALUES (?1, ?2)",
+            ),
+            ShelfTagScope::Volume => (
+                work_id,
+                "DELETE FROM work_tags WHERE work_id = ?1",
+                "INSERT OR IGNORE INTO work_tags(work_id, tag) VALUES (?1, ?2)",
+            ),
+        };
+        tx.execute(delete, [key])?;
+        for tag in tags.iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()) {
+            tx.execute(insert, params![key, tag])?;
+        }
+        tx.commit()?;
         self.list_works()
     }
 
@@ -1661,7 +1721,7 @@ impl ReaderStore {
                         params![merged_status.as_str(), now, target_wid],
                     )?;
 
-                    cleanup_work_and_edition_tx(&tx, &existing.work_id, &existing.edition_id, &now)?;
+                    cleanup_work_and_edition_tx(&tx, &existing.work_id, &existing.edition_id, target_wid, &now)?;
                     (existing.source_id, target_wid.to_string())
                 } else {
                     tx.execute(
@@ -1952,7 +2012,7 @@ impl ReaderStore {
             params![new_work_id, new_edition_id, now, source_id],
         )?;
 
-        cleanup_work_and_edition_tx(&tx, &old_work_id, &old_edition_id, &now)?;
+        cleanup_work_and_edition_tx(&tx, &old_work_id, &old_edition_id, &new_work_id, &now)?;
 
         tx.commit()?;
         self.list_works()
@@ -2188,7 +2248,9 @@ impl ReaderStore {
                         .flatten();
                     tx.execute("DELETE FROM sources WHERE source_id=?1", [source_id])?;
                     tx.execute("INSERT OR REPLACE INTO deleted_entities VALUES ('source',?1,?2)", params![source_id, now])?;
-                    cleanup_work_and_edition_tx(&tx, &current_source.work_id, &current_source.edition_id, &now)?;
+                    cleanup_work_and_edition_tx(
+                        &tx, &current_source.work_id, &current_source.edition_id, &existing_work_id, &now,
+                    )?;
                     tx.commit()?;
                     if backfill_existing_cover {
                         temp_cover.0.take();
@@ -2930,10 +2992,20 @@ fn resolve_or_create_edition_tx(
     Ok(edition_id)
 }
 
+pub(crate) fn merge_work_tags_tx(tx: &Transaction<'_>, from: &str, to: &str) -> Result<(), CoreError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO work_tags(work_id, tag)
+         SELECT ?1, tag FROM work_tags WHERE work_id = ?2 ORDER BY rowid",
+        params![to, from],
+    )?;
+    Ok(())
+}
+
 fn cleanup_work_and_edition_tx(
     tx: &Transaction<'_>,
     work_id: &str,
     edition_id: &str,
+    destination_work_id: &str,
     now: &str,
 ) -> Result<(), CoreError> {
     let edition_sources: i64 = tx.query_row(
@@ -2958,6 +3030,7 @@ fn cleanup_work_and_edition_tx(
         |row| row.get(0),
     )?;
     if work_sources == 0 {
+        merge_work_tags_tx(tx, work_id, destination_work_id)?;
         tx.execute("DELETE FROM works WHERE work_id = ?1", params![work_id])?;
         tx.execute(
             "INSERT OR REPLACE INTO deleted_entities VALUES ('work', ?1, ?2)",

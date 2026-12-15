@@ -40,7 +40,7 @@ export function groupWorksBySeries(works: WorkSummary[]): Array<{ seriesName: st
   const result: Array<{ seriesName: string | null; works: WorkSummary[] }> = [];
   for (const work of works) {
     const name = work.seriesName?.trim() || "";
-    if (name && groups.get(name)!.length > 1) {
+    if (name) {
       if (!emitted.has(name)) {
         emitted.add(name);
         const sorted = groups.get(name)!.slice().sort((a, b) => {

@@ -61,6 +61,7 @@ fn scenario(adapter: &dyn ProgressSyncAdapter) {
     let b_work = b.list_works().unwrap()[0].work_id.clone();
     a.set_work_status(&a_work, WorkStatus::Reading).unwrap();
     b.set_work_status(&b_work, WorkStatus::Read).unwrap();
+    b.set_shelf_tags(&b_work, reader_core::types::ShelfTagScope::Volume, &["local".into()]).unwrap();
     a.bind_dav_source("shared", "dav-private-identifier", "shelf/book.pdf").unwrap();
     a.save_local_position("shared", position(10), None).unwrap();
     let public = a.save_dav_account(DavAccountInput {
@@ -79,6 +80,8 @@ fn scenario(adapter: &dyn ProgressSyncAdapter) {
     let b_connection = rusqlite::Connection::open(tmp.path().join("b.db")).unwrap();
     let aliases: u32 = b_connection.query_row("SELECT COUNT(*) FROM sync_aliases", [], |row| row.get(0)).unwrap();
     assert_eq!(aliases, 3);
+    assert_eq!(b.get_work(&a_work).unwrap().unwrap().volume_tags, ["local"]);
+    assert!(a.get_work(&a_work).unwrap().unwrap().volume_tags.is_empty());
     assert_eq!(a.get_work(&a_work).unwrap().unwrap().status, WorkStatus::Read);
 
     import(&mut a, "second", 'b', Some(a_work.clone()));

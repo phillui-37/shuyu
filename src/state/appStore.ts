@@ -22,6 +22,7 @@ import {
   type ProbeResult,
   type ReaderSettings,
   type ReadingDirection,
+  type ShelfTagScope,
   type SourcePosition,
   type SourceRecord,
   type SourceRelation,
@@ -95,6 +96,7 @@ export type ActiveDialog =
   | { kind: "local-import"; response: LocalInspectionResponse; davBinding?: DavBinding }
   | { kind: "missing-content"; sourceId: string; initialPreview?: RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> } }
   | { kind: "work-details"; workId: string }
+  | { kind: "shelf-tags"; workId: string; scope: ShelfTagScope; title: string; tags: string[] }
   | { kind: "update" };
 
 export interface AppStoreState {
@@ -192,6 +194,7 @@ export interface AppStoreActions {
   openExternalTools: () => void;
   openRelationDialog: (probe?: ProbeResult | null) => void;
   openWorkDetails: (workId: string) => void;
+  openShelfTags: (work: WorkSummary, scope: ShelfTagScope) => void;
   openUpdateDialog: () => void;
   checkForUpdate: (force?: boolean) => Promise<void>;
   openExternalUrl: (url: string) => Promise<void>;
@@ -1424,6 +1427,18 @@ export function createAppStore(): AppStoreValue {
     openWorkDetails(workId: string) {
       setState((draft) => {
         draft.dialog = { kind: "work-details", workId };
+      });
+    },
+
+    openShelfTags(work, scope) {
+      setState((draft) => {
+        draft.dialog = {
+          kind: "shelf-tags",
+          workId: work.workId,
+          scope,
+          title: scope === "volume" ? work.title : scope.series,
+          tags: (scope === "volume" ? work.volumeTags : work.seriesTags) ?? [],
+        };
       });
     },
 

@@ -646,6 +646,13 @@ pub struct EditionSummary {
     pub sources: Vec<SourceRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShelfTagScope {
+    Series(String),
+    Volume,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkSummary {
@@ -662,6 +669,10 @@ pub struct WorkSummary {
     pub series_name: Option<String>,
     #[serde(default)]
     pub volume_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_tags: Vec<String>,
     #[serde(default)]
     pub cover_data_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

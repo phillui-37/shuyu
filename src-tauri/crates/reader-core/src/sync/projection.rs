@@ -6,7 +6,7 @@ use super::{
     SyncAlias, SyncEdition, SyncReaderSettings, SyncSnapshot, SyncSource, SyncWork,
     SYNC_SCHEMA_VERSION_V1, SYNC_SCHEMA_VERSION_V2,
 };
-use crate::store::{now_utc_iso, save_reader_settings_with_timestamp_tx, upsert_position_tx};
+use crate::store::{merge_work_tags_tx, now_utc_iso, save_reader_settings_with_timestamp_tx, upsert_position_tx};
 use crate::types::PageTurnDirection;
 use crate::{CoreError, ReaderStore};
 
@@ -112,6 +112,13 @@ pub(super) fn apply(
             params![id, work.title, work.author, work.status.as_str(), work.series_name, work.volume_number,
                 work.updated_at, cover],
         )?;
+    }
+    // Preserve device-local tags when reconciliation replaces a work ID.
+    for alias in aliases.iter().filter(|alias| alias.kind == "work"
+        && before.works.contains_key(&alias.alias_id)
+        && after.works.get(&alias.canonical_id).is_some_and(|work| !work.deleted))
+    {
+        merge_work_tags_tx(tx, &alias.alias_id, &alias.canonical_id)?;
     }
     for (id, edition) in &after.editions {
         if edition.deleted || before.editions.get(id) == Some(edition) { continue; }
