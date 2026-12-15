@@ -1,6 +1,7 @@
 pub(crate) mod stage3;
 
 use crate::external_webview;
+use reader_core::types::ShelfTagScope;
 use reader_core::{
     cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, EpubChapterPayload,
     EpubManifestPayload, ExportedSiteProfile, ProfileValidationResult,
@@ -453,6 +454,27 @@ pub fn update_work_details(
     store
         .update_work_details(&work_id, &title, &author, &series_name, &volume_number, status)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_shelf_tags(
+    work_id: String,
+    scope: ShelfTagScope,
+    tags: Vec<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<WorkSummary>, String> {
+    let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.set_shelf_tags(&work_id, scope, &tags).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_series(
+    series_id: String,
+    name: String,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<WorkSummary>, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.rename_series(&series_id, &name).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

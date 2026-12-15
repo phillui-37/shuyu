@@ -22,6 +22,7 @@ import {
   type ProbeResult,
   type ReaderSettings,
   type ReadingDirection,
+  type ShelfTagScope,
   type SourcePosition,
   type SourceRecord,
   type SourceRelation,
@@ -95,6 +96,7 @@ export type ActiveDialog =
   | { kind: "local-import"; response: LocalInspectionResponse; davBinding?: DavBinding }
   | { kind: "missing-content"; sourceId: string; initialPreview?: RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> } }
   | { kind: "work-details"; workId: string }
+  | { kind: "shelf-tags"; workId: string; scope: ShelfTagScope; title: string; tags: string[] }
   | { kind: "update" };
 
 export interface AppStoreState {
@@ -174,6 +176,7 @@ export interface AppStoreActions {
   }) => Promise<void>;
   setWorkStatus: (workId: string, status: WorkStatus) => Promise<void>;
   updateWorkDetails: (input: WorkDetailsInput) => Promise<void>;
+  renameSeries: (seriesId: string, name: string) => Promise<void>;
   detachSource: (sourceId: string) => Promise<void>;
   saveSiteProfile: (rawJson: string) => Promise<void>;
   saveStage1Check: (
@@ -192,6 +195,7 @@ export interface AppStoreActions {
   openExternalTools: () => void;
   openRelationDialog: (probe?: ProbeResult | null) => void;
   openWorkDetails: (workId: string) => void;
+  openShelfTags: (work: WorkSummary, scope: ShelfTagScope) => void;
   openUpdateDialog: () => void;
   checkForUpdate: (force?: boolean) => Promise<void>;
   openExternalUrl: (url: string) => Promise<void>;
@@ -1259,6 +1263,15 @@ export function createAppStore(): AppStoreValue {
       });
     },
 
+    async renameSeries(seriesId: string, name: string) {
+      const clean = name.trim();
+      const works = await ipc.renameSeries(seriesId, clean);
+      setState((draft) => {
+        draft.boot.works = works;
+        draft.notice = `✓ 已將系列改名為「${clean}」`;
+      });
+    },
+
     async detachSource(sourceId: string) {
       const works = await ipc.detachSource(sourceId);
       setState((draft) => {
@@ -1424,6 +1437,18 @@ export function createAppStore(): AppStoreValue {
     openWorkDetails(workId: string) {
       setState((draft) => {
         draft.dialog = { kind: "work-details", workId };
+      });
+    },
+
+    openShelfTags(work, scope) {
+      setState((draft) => {
+        draft.dialog = {
+          kind: "shelf-tags",
+          workId: work.workId,
+          scope,
+          title: scope === "volume" ? work.title : (work.seriesName?.trim() || ""),
+          tags: (scope === "volume" ? work.volumeTags : work.seriesTags) ?? [],
+        };
       });
     },
 

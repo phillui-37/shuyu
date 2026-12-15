@@ -5,7 +5,8 @@ import type { AppEvents } from "./ipc";
 
 import bilinovelProfile from "../site-profiles/bilinovel.json" with { type: "json" };
 import kindleProfile from "../site-profiles/kindle-jp.json" with { type: "json" };
-import { createMockStage3, deduplicateMockPlaceholder, enrichMockPlaceholder, mockRecoveryPreview } from "./mock-stage3.ts";
+import { createMockStage3, deduplicateMockPlaceholder, enrichMockPlaceholder, mockRecoveryPreview, removeMockSource } from "./mock-stage3.ts";
+import { normalizeShelfTags } from "./shelfTags.ts";
 import { validateProfileDraft } from "./stage4-helpers.ts";
 import type {
   BatteryStatus,
@@ -208,13 +209,68 @@ const clone = <T>(v: T): T => structuredClone(v);
 const allSources = () => state.works.flatMap((w) => w.editions.flatMap((e) => e.sources));
 const findSource = (sourceId: string) => allSources().find((s) => s.sourceId === sourceId);
 const findWork = (workId: string) => state.works.find((w) => w.workId === workId);
+const seriesById = new Map<string, { name: string; tags: string[] }>();
 
-function removeSource(src: SourceRecord) {
-  for (const w of state.works) {
-    for (const e of w.editions) e.sources = e.sources.filter((s) => s.sourceId !== src.sourceId);
-    w.editions = w.editions.filter((e) => e.sources.length > 0);
+function findSeriesByName(name: string): string | undefined {
+  const clean = name.trim();
+  for (const [sid, entry] of seriesById.entries()) {
+    if (entry.name === clean) return sid;
   }
-  state.works = state.works.filter((w) => w.editions.length > 0);
+  return undefined;
+}
+
+function syncSeriesViews() {
+  for (const member of state.works) {
+    if (member.seriesId && seriesById.has(member.seriesId)) {
+      const entry = seriesById.get(member.seriesId)!;
+      member.seriesName = entry.name;
+      member.seriesTags = entry.tags.length ? [...entry.tags] : undefined;
+    } else {
+      member.seriesId = null;
+      member.seriesTags = undefined;
+    }
+  }
+}
+
+function pruneMockSeries(seriesId: string | null | undefined) {
+  if (!seriesId) return;
+  if (!state.works.some((w) => w.seriesId === seriesId)) {
+    seriesById.delete(seriesId);
+  }
+}
+
+function assignMockWorkSeries(work: WorkSummary, rawSeriesName: string) {
+  const clean = rawSeriesName.trim();
+  const oldSid = work.seriesId ?? null;
+  if (!clean) {
+    work.seriesId = null;
+    work.seriesName = null;
+    work.seriesTags = undefined;
+    pruneMockSeries(oldSid);
+    return;
+  }
+  const existingSid = findSeriesByName(clean);
+  if (existingSid) {
+    work.seriesId = existingSid;
+    work.seriesName = clean;
+    if (oldSid && oldSid !== existingSid) pruneMockSeries(oldSid);
+    syncSeriesViews();
+    return;
+  }
+  if (oldSid && state.works.filter((w) => w.seriesId === oldSid).length === 1) {
+    const entry = seriesById.get(oldSid);
+    if (entry) {
+      entry.name = clean;
+      syncSeriesViews();
+      return;
+    }
+  }
+  const newSid = id("series");
+  seriesById.set(newSid, { name: clean, tags: [] });
+  work.seriesId = newSid;
+  work.seriesName = clean;
+  pruneMockSeries(oldSid);
+  syncSeriesViews();
 }
 
 const stage3 = createMockStage3(() => state.works, async (path) => {
@@ -301,7 +357,7 @@ function upsert(input: UpsertSourceInput): WorkSummary[] {
   const target = input.targetWorkId ? findWork(input.targetWorkId) : undefined;
   const relocate = !!target && !!input.relation && input.relation !== "separate" && target.workId !== src.workId;
   if (!src.workId || relocate) {
-    if (src.workId) removeSource(src);
+    if (src.workId) removeMockSource(state.works, src, target);
     if (target && input.relation && input.relation !== "separate") {
       const status = RANK[target.status] >= RANK[prevStatus] ? target.status : prevStatus;
       target.status = status;
@@ -325,6 +381,10 @@ function upsert(input: UpsertSourceInput): WorkSummary[] {
     }
   }
   const work = findWork(src.workId)!;
+  if (input.seriesName?.trim() && !work.seriesId) {
+    assignMockWorkSeries(work, input.seriesName);
+  }
+  if (input.volumeNumber?.trim()) work.volumeNumber = input.volumeNumber.trim();
   if (work.status === "unread") work.status = "reading";
   if (src.position) {
     work.lastReadSourceId = src.sourceId;
@@ -683,8 +743,45 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       }
       work.title = title;
       work.author = String(args.author ?? "").trim();
-      work.seriesName = String(args.seriesName ?? "").trim() || null;
+      assignMockWorkSeries(work, String(args.seriesName ?? ""));
       work.volumeNumber = String(args.volumeNumber ?? "").trim() || null;
+      return clone(state.works);
+    }
+    case "rename_series": {
+      const sid = String(args.seriesId ?? "").trim();
+      const newName = String(args.name ?? "").trim();
+      if (!newName) throw new Error("[blankSeriesName] Series name must not be blank");
+      const entry = seriesById.get(sid);
+      if (!entry) throw new Error("找不到系列");
+      const existingTarget = findSeriesByName(newName);
+      if (existingTarget && existingTarget !== sid) {
+        const target = seriesById.get(existingTarget)!;
+        target.tags = normalizeShelfTags([...target.tags, ...entry.tags]);
+        for (const member of state.works) {
+          if (member.seriesId === sid) member.seriesId = existingTarget;
+        }
+        seriesById.delete(sid);
+      } else {
+        entry.name = newName;
+      }
+      syncSeriesViews();
+      return clone(state.works);
+    }
+    case "set_shelf_tags": {
+      const work = findWork(args.workId);
+      if (!work) throw new Error("找不到作品");
+      const tags = normalizeShelfTags(args.tags);
+      if (typeof args.scope?.seriesId === "string") {
+        const sid = args.scope.seriesId.trim();
+        const entry = seriesById.get(sid);
+        if (!entry || work.seriesId !== sid) throw new Error("找不到系列");
+        entry.tags = tags;
+        syncSeriesViews();
+      } else if (args.scope === "volume") {
+        work.volumeTags = tags.length ? tags : undefined;
+      } else {
+        throw new Error("無效的標籤範圍");
+      }
       return clone(state.works);
     }
     case "set_work_status": {
@@ -696,9 +793,15 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "detach_source": {
       const src = findSource(args.sourceId);
       if (!src) throw new Error("找不到來源");
-      const status = findWork(src.workId)?.status ?? "unread";
-      removeSource(src);
-      newWorkFor(src, status);
+      const oldWork = findWork(src.workId);
+      const status = oldWork?.status ?? "unread";
+      const oldSid = oldWork?.seriesId;
+      const replacement = newWorkFor({ ...src }, status);
+      const detachedSrc = replacement.editions[0]!.sources[0]!;
+      removeMockSource(state.works, src, replacement);
+      detachedSrc.workId = replacement.workId;
+      detachedSrc.editionId = replacement.editions[0]!.editionId;
+      pruneMockSeries(oldSid);
       return clone(state.works);
     }
     case "save_stage1_check": {

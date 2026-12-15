@@ -588,14 +588,20 @@ impl ReaderStore {
         let now = now_utc_iso();
         let edition_id = uuid::Uuid::new_v4().to_string();
         let source_id = uuid::Uuid::new_v4().to_string();
+        let resolved_series = match series_name {
+            Some(raw) => super::resolve_or_create_series_tx(&tx, raw, &now)?,
+            None => None,
+        };
         tx.execute(
-            "INSERT INTO works(work_id,title,author,status,series_name,volume_number,cover_path,cover_sha256,cover_mime,cover_updated_at,created_at,updated_at)
-             VALUES(?1,?2,?3,'unread',?4,?5,?6,?7,?8,?9,?10,?10)",
+            "INSERT INTO works(work_id,title,author,status,series_id,series_name,series_updated_at,volume_number,cover_path,cover_sha256,cover_mime,cover_updated_at,created_at,updated_at)
+             VALUES(?1,?2,?3,'unread',?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
             params![
                 work_id,
                 title,
                 author,
-                series_name,
+                resolved_series.as_ref().map(|(sid, _)| sid.as_str()),
+                resolved_series.as_ref().map(|(_, name)| name.as_str()),
+                resolved_series.as_ref().map(|_| now.as_str()),
                 volume_number,
                 stored_cover.as_ref().map(|c| c.path.to_string_lossy().into_owned()),
                 stored_cover.as_ref().map(|c| c.sha256.as_str()),

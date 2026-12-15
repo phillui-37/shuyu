@@ -61,6 +61,9 @@ pub enum CoreError {
     #[error("Work title must not be blank")]
     BlankWorkTitle,
 
+    #[error("Series name must not be blank")]
+    BlankSeriesName,
+
     #[error("Invalid enum value '{value}' for {kind}")]
     InvalidEnumValue { kind: &'static str, value: String },
 
@@ -118,6 +121,7 @@ impl CoreError {
             Self::MissingRequiredField { .. } => "missingRequiredField",
             Self::NotFound(_) => "notFound",
             Self::BlankWorkTitle => "blankWorkTitle",
+            Self::BlankSeriesName => "blankSeriesName",
             Self::InvalidEnumValue { .. } => "invalidEnumValue",
             Self::UnsupportedFormat { .. } => "unsupportedFormat",
             Self::LocalParse { .. } => "localParse",

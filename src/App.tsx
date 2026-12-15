@@ -4,6 +4,7 @@ import { dispatchSystemBackRequest } from "./stage5-lifecycle";
 import { ExternalToolsDialog } from "./components/ExternalToolsDialog";
 import { LocalImportDialog } from "./components/LocalImportDialog";
 import { MissingContentDialog } from "./components/MissingContentDialog";
+import { ShelfTagsDialog } from "./components/ShelfTagsDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WorkDetailsDialog } from "./components/WorkDetailsDialog";
 import { SyncScreen } from "./screens/SyncScreen";
@@ -289,6 +290,7 @@ function Shell() {
       <LocalImportDialog />
       <MissingContentDialog />
       <WorkDetailsDialog />
+      <ShelfTagsDialog />
       <UpdateDialog />
     </>
   );

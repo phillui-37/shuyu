@@ -1,8 +1,9 @@
 use super::{find_candidates, recover_source, BackendAdapter, RecoveryConfirmation};
 use reader_core::cache::CacheResult;
 use reader_core::sync::{
-    self, ConflictChoice, DirectorySyncAdapter, DirectoryThumbnailSyncAdapter, SyncOutcome,
-    SyncStateSummary, UpgradeMigrationOutcome, WebDavSyncAdapter, WebDavThumbnailSyncAdapter,
+    self, ConflictChoice, DirectoryShelfTagsSyncAdapter, DirectorySyncAdapter,
+    DirectoryThumbnailSyncAdapter, SyncOutcome, SyncStateSummary, UpgradeMigrationOutcome,
+    WebDavShelfTagsSyncAdapter, WebDavSyncAdapter, WebDavThumbnailSyncAdapter,
 };
 #[cfg(dev_checks)]
 use reader_core::sync::{
@@ -550,10 +551,16 @@ pub async fn sync_now(
                         }
                     }
                 }
+                let tags_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
                 let thumb_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
                 let dav = WebDavClient::new(config).map_err(ipc_error)?;
                 let outcome = sync::sync_with_adapter(&store, &WebDavSyncAdapter::new(&target_id, dav), &device_id)
                     .map_err(ipc_error)?;
+                if let Ok(tags_adapter) = WebDavShelfTagsSyncAdapter::new(tags_dav) {
+                    if let Err(err) = sync::sync_shelf_tags_with_adapter(&store, &target_id, &tags_adapter) {
+                        eprintln!("[shuyu] webdav shelf tags sync skipped: {err}");
+                    }
+                }
                 if let Ok(thumb_adapter) = WebDavThumbnailSyncAdapter::new(thumb_dav) {
                     if let Err(err) = sync::sync_thumbnails_with_adapter(&store, &target_id, &thumb_adapter) {
                         eprintln!("[shuyu] webdav thumbnail sync skipped: {err}");
@@ -566,6 +573,10 @@ pub async fn sync_now(
                     .map_or_else(|| data_dir.join("sync-test-dir"), PathBuf::from);
                 let outcome = sync::sync_with_adapter(&store, &DirectorySyncAdapter::new(&target_id, &directory), &device_id)
                     .map_err(ipc_error)?;
+                let tags_adapter = DirectoryShelfTagsSyncAdapter::new(&directory);
+                if let Err(err) = sync::sync_shelf_tags_with_adapter(&store, &target_id, &tags_adapter) {
+                    eprintln!("[shuyu] directory shelf tags sync skipped: {err}");
+                }
                 let thumb_adapter = DirectoryThumbnailSyncAdapter::new(&directory);
                 if let Err(err) = sync::sync_thumbnails_with_adapter(&store, &target_id, &thumb_adapter) {
                     eprintln!("[shuyu] directory thumbnail sync skipped: {err}");

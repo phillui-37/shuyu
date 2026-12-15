@@ -1,6 +1,6 @@
-import { createMemo, For, Show, useContext } from "solid-js";
+import { createMemo, createSignal, For, Show, useContext } from "solid-js";
 import { workCoverSrc } from "../coverThumbnail";
-import type { WorkStatus, WorkSummary } from "../ipc";
+import type { ShelfTagScope, WorkStatus, WorkSummary } from "../ipc";
 import { groupWorksBySeries } from "../pagination";
 import {
   DIRECTION_LABELS,
@@ -11,11 +11,33 @@ import {
   PROVIDER_LABELS,
   WORK_STATUS_LABELS,
 } from "../presets";
+import { filterWorksByTag, shelfTagOptions } from "../shelfTags";
 import { AppStoreContext } from "../state/appStore";
 
 const WORK_STATUSES: WorkStatus[] = ["unread", "reading", "read"];
 
-function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
+function ShelfTags(props: { work: WorkSummary; scope: ShelfTagScope; onFilter: (tag: string) => void }) {
+  const [, actions] = useContext(AppStoreContext);
+  const tags = createMemo(() => props.scope === "volume" ? props.work.volumeTags : props.work.seriesTags);
+  const label = createMemo(() => props.scope === "volume" ? "單冊標籤" : "系列標籤");
+
+  return (
+    <div class="row-actions shelf-tags">
+      <For each={tags()}>
+        {(tag) => (
+          <button type="button" class="shelf-tag" aria-label={`篩選標籤「${tag}」`} onClick={() => props.onFilter(tag)}>
+            {tag}
+          </button>
+        )}
+      </For>
+      <button type="button" class="btn quiet" onClick={() => actions.openShelfTags(props.work, props.scope)}>
+        {tags()?.length ? "編輯" : "＋ "}{label()}
+      </button>
+    </div>
+  );
+}
+
+function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void }) {
   const [, actions] = useContext(AppStoreContext);
 
   const totalSources = createMemo(() =>
@@ -55,21 +77,12 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
                 · {props.work.author || "佚名"} ({props.work.editions.length} 版本 / {totalSources()} 來源)
               </small>
             </h3>
-            <Show
-              when={
-                (props.work.seriesName && !props.inSeriesGroup) ||
-                props.work.volumeNumber
-              }
-            >
-              <div class="row-actions" style={{ "margin-top": "4px" }}>
-                <Show when={props.work.seriesName && !props.inSeriesGroup}>
-                  <span class="badge">系列：{props.work.seriesName}</span>
-                </Show>
-                <Show when={props.work.volumeNumber}>
-                  {(vol) => <span class="badge accent">第 {vol()} 冊</span>}
-                </Show>
-              </div>
-            </Show>
+            <div class="row-actions">
+              <Show when={props.work.volumeNumber}>
+                {(vol) => <span class="badge accent">第 {vol()} 冊</span>}
+              </Show>
+              <ShelfTags work={props.work} scope="volume" onFilter={props.onFilter} />
+            </div>
           </div>
         </div>
 
@@ -166,11 +179,95 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
   );
 }
 
+function SeriesGroupHeader(props: {
+  seriesId: string | null;
+  seriesName: string;
+  count: number;
+  filtered: boolean;
+  representativeWork: WorkSummary;
+  onFilter: (tag: string) => void;
+}) {
+  const [, actions] = useContext(AppStoreContext);
+  const [renaming, setRenaming] = createSignal(false);
+  const [draftName, setDraftName] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [renameError, setRenameError] = createSignal("");
+
+  function startRename() {
+    setDraftName(props.seriesName);
+    setRenameError("");
+    setRenaming(true);
+  }
+
+  async function submitRename(event: SubmitEvent) {
+    event.preventDefault();
+    const sid = props.seriesId;
+    const clean = draftName().trim();
+    if (!sid || !clean || busy()) return;
+    setBusy(true);
+    setRenameError("");
+    try {
+      await actions.renameSeries(sid, clean);
+      setRenaming(false);
+    } catch (err) {
+      setRenameError(`系列改名失敗：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <header class="series-group-head">
+      <Show
+        when={renaming()}
+        fallback={
+          <div class="row-actions">
+            <h3 class="serif">{props.seriesName}</h3>
+            <span class="badge accent">{props.filtered ? "符合" : "系列"} · {props.count} 冊</span>
+            <Show when={props.seriesId}>
+              <button type="button" class="btn quiet" onClick={startRename}>改名</button>
+            </Show>
+          </div>
+        }
+      >
+        <form class="row-actions series-rename-form" onSubmit={(event) => void submitRename(event)}>
+          <input
+            type="text"
+            aria-label="新系列名稱"
+            disabled={busy()}
+            value={draftName()}
+            onInput={(event) => setDraftName(event.currentTarget.value)}
+          />
+          <button type="submit" class="btn primary" disabled={busy() || !draftName().trim()}>
+            {busy() ? "儲存中…" : "儲存"}
+          </button>
+          <button type="button" class="btn quiet" disabled={busy()} onClick={() => setRenaming(false)}>
+            取消
+          </button>
+          <Show when={renameError()}><p class="alert" role="alert">{renameError()}</p></Show>
+        </form>
+      </Show>
+      <Show when={props.seriesId}>
+        {(sid) => (
+          <ShelfTags
+            work={props.representativeWork}
+            scope={{ seriesId: sid() }}
+            onFilter={props.onFilter}
+          />
+        )}
+      </Show>
+    </header>
+  );
+}
+
 export function LibraryScreen() {
   const [state, actions] = useContext(AppStoreContext);
 
-  const hero = createMemo(() => pickHeroEntry(state.boot.works));
-  const seriesGroups = createMemo(() => groupWorksBySeries(state.boot.works));
+  const tagOptions = createMemo(() => shelfTagOptions(state.boot.works));
+  const [tag, setTag] = createSignal<string>((previous = "") => tagOptions().includes(previous) ? previous : "");
+  const visibleWorks = createMemo(() => filterWorksByTag(state.boot.works, tag()));
+  const hero = createMemo(() => tag() ? null : pickHeroEntry(state.boot.works));
+  const seriesGroups = createMemo(() => groupWorksBySeries(visibleWorks()));
 
   return (
     <>
@@ -244,8 +341,22 @@ export function LibraryScreen() {
       </Show>
 
       <div class="heading">
-        <h2>所有作品</h2>
-        <small class="meta">{state.boot.works.length} 部作品</small>
+        <h2>{tag() ? "篩選結果" : "所有作品"}</h2>
+        <div class="row-actions shelf-filter">
+          <Show when={tagOptions().length}>
+            <label class="work-status">
+              標籤
+              <select value={tag()} onChange={(event) => setTag(event.currentTarget.value)}>
+                <option value="">全部標籤</option>
+                <For each={tagOptions()}>{(option) => <option value={option}>{option}</option>}</For>
+              </select>
+            </label>
+            <Show when={tag()}>
+              <button type="button" class="btn quiet" onClick={() => setTag("")}>清除篩選</button>
+            </Show>
+          </Show>
+          <small class="meta" aria-live="polite">{visibleWorks().length} 部作品</small>
+        </div>
       </div>
 
       <div class="stack">
@@ -261,16 +372,20 @@ export function LibraryScreen() {
             {(group) => (
               <Show
                 when={group.seriesName}
-                fallback={<WorkCard work={group.works[0]!} inSeriesGroup={false} />}
+                fallback={<WorkCard work={group.works[0]!} onFilter={setTag} />}
               >
                 {(seriesName) => (
                   <section class="series-group">
-                    <header class="series-group-head">
-                      <h3 class="serif">{seriesName()}</h3>
-                      <span class="badge accent">系列 · {group.works.length} 冊</span>
-                    </header>
+                    <SeriesGroupHeader
+                      seriesId={group.seriesId}
+                      seriesName={seriesName()}
+                      count={group.works.length}
+                      filtered={Boolean(tag())}
+                      representativeWork={group.works[0]!}
+                      onFilter={setTag}
+                    />
                     <For each={group.works}>
-                      {(work) => <WorkCard work={work} inSeriesGroup={true} />}
+                      {(work) => <WorkCard work={work} onFilter={setTag} />}
                     </For>
                   </section>
                 )}

@@ -6,7 +6,9 @@ use super::{
     SyncAlias, SyncEdition, SyncReaderSettings, SyncSnapshot, SyncSource, SyncWork,
     SYNC_SCHEMA_VERSION_V1, SYNC_SCHEMA_VERSION_V2,
 };
-use crate::store::{now_utc_iso, save_reader_settings_with_timestamp_tx, upsert_position_tx};
+use crate::store::{
+    merge_work_tags_tx, now_utc_iso, save_reader_settings_with_timestamp_tx, upsert_position_tx,
+};
 use crate::types::PageTurnDirection;
 use crate::{CoreError, ReaderStore};
 
@@ -112,6 +114,22 @@ pub(super) fn apply(
             params![id, work.title, work.author, work.status.as_str(), work.series_name, work.volume_number,
                 work.updated_at, cover],
         )?;
+        let prev_series = before.works.get(id).and_then(|w| w.series_name.as_deref());
+        if before.works.contains_key(id) && prev_series != work.series_name.as_deref() {
+            // Defer series_id re-binding to the shelf-tags sidecar sync so cross-device
+            // series renames do not create spurious series IDs or tombstones.
+            tx.execute(
+                "UPDATE works SET series_id = NULL, series_updated_at = NULL WHERE work_id = ?1",
+                [id],
+            )?;
+        }
+    }
+    // Preserve volume tags when reconciliation replaces a work ID.
+    for alias in aliases.iter().filter(|alias| alias.kind == "work"
+        && before.works.contains_key(&alias.alias_id)
+        && after.works.get(&alias.canonical_id).is_some_and(|work| !work.deleted))
+    {
+        merge_work_tags_tx(tx, &alias.alias_id, &alias.canonical_id, &now)?;
     }
     for (id, edition) in &after.editions {
         if edition.deleted || before.editions.get(id) == Some(edition) { continue; }
@@ -231,6 +249,27 @@ pub(super) fn apply(
         tx.execute("DELETE FROM editions WHERE edition_id=?1", [id])?;
     }
     for id in before.works.keys().filter(|id| after.works.get(*id).is_none_or(|work| work.deleted)) {
+        // When an already-synced work is deleted because all its sources were relocated into
+        // one surviving destination work (producing no reconciliation alias), carry its volume tags over.
+        let mut destinations = BTreeSet::<&str>::new();
+        for (src_id, _prev_src) in before.sources.iter().filter(|(_, s)| s.work_id == *id) {
+            let resolved_src_id = aliases
+                .iter()
+                .find(|a| a.kind == "source" && a.alias_id == *src_id)
+                .map_or(src_id.as_str(), |a| a.canonical_id.as_str());
+            if let Some(next_src) = after.sources.get(resolved_src_id) {
+                if next_src.work_id != *id
+                    && after.works.get(&next_src.work_id).is_some_and(|w| !w.deleted)
+                {
+                    destinations.insert(next_src.work_id.as_str());
+                }
+            }
+        }
+        if destinations.len() == 1 {
+            if let Some(&dest_work_id) = destinations.iter().next() {
+                merge_work_tags_tx(tx, id, dest_work_id, &now)?;
+            }
+        }
         if let Some(cover_path) = tx
             .query_row("SELECT cover_path FROM works WHERE work_id=?1", [id], |row| row.get::<_, Option<String>>(0))
             .optional()?

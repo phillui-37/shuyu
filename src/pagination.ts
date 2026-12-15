@@ -30,20 +30,35 @@ export function resolvePairedImageSpread(
   return [index];
 }
 
-export function groupWorksBySeries(works: WorkSummary[]): Array<{ seriesName: string | null; works: WorkSummary[] }> {
-  const groups = new Map<string, WorkSummary[]>();
+export function groupWorksBySeries(
+  works: WorkSummary[],
+): Array<{ seriesId: string | null; seriesName: string | null; works: WorkSummary[] }> {
+  const groups = new Map<string, { seriesId: string | null; seriesName: string; works: WorkSummary[] }>();
+  const keyFor = (work: WorkSummary): { key: string; seriesId: string | null; seriesName: string } | null => {
+    const name = work.seriesName?.trim() || "";
+    const sid = work.seriesId?.trim() || null;
+    if (!name && !sid) return null;
+    return { key: sid ?? `name:${name}`, seriesId: sid, seriesName: name || sid! };
+  };
   for (const work of works) {
-    const name = work.seriesName?.trim();
-    if (name) groups.set(name, [...(groups.get(name) ?? []), work]);
+    const info = keyFor(work);
+    if (!info) continue;
+    const existing = groups.get(info.key);
+    if (existing) {
+      existing.works.push(work);
+    } else {
+      groups.set(info.key, { seriesId: info.seriesId, seriesName: info.seriesName, works: [work] });
+    }
   }
   const emitted = new Set<string>();
-  const result: Array<{ seriesName: string | null; works: WorkSummary[] }> = [];
+  const result: Array<{ seriesId: string | null; seriesName: string | null; works: WorkSummary[] }> = [];
   for (const work of works) {
-    const name = work.seriesName?.trim() || "";
-    if (name && groups.get(name)!.length > 1) {
-      if (!emitted.has(name)) {
-        emitted.add(name);
-        const sorted = groups.get(name)!.slice().sort((a, b) => {
+    const info = keyFor(work);
+    if (info) {
+      if (!emitted.has(info.key)) {
+        emitted.add(info.key);
+        const group = groups.get(info.key)!;
+        const sorted = group.works.slice().sort((a, b) => {
           const av = Number(a.volumeNumber);
           const bv = Number(b.volumeNumber);
           const an = Boolean(a.volumeNumber?.trim()) && Number.isFinite(av);
@@ -56,10 +71,10 @@ export function groupWorksBySeries(works: WorkSummary[]): Array<{ seriesName: st
                 ? 1
                 : (a.volumeNumber ?? "").localeCompare(b.volumeNumber ?? "", undefined, { numeric: true });
         });
-        result.push({ seriesName: name, works: sorted });
+        result.push({ seriesId: group.seriesId, seriesName: group.seriesName, works: sorted });
       }
     } else {
-      result.push({ seriesName: null, works: [work] });
+      result.push({ seriesId: null, seriesName: null, works: [work] });
     }
   }
   return result;

@@ -1,6 +1,7 @@
 // Shared data types — mirrors docs/stage1-contract.md §2 exactly (JSON camelCase over Tauri IPC).
 
 export type WorkStatus = "unread" | "reading" | "read";
+export type ShelfTagScope = { seriesId: string } | "volume";
 export type ReaderFontFamily = "serif" | "sans";
 export type PageTurnDirection = "auto" | "rtl" | "ltr";
 export type ReaderHudMetric =
@@ -107,8 +108,11 @@ export interface WorkSummary {
   editions: EditionSummary[];
   lastReadSourceId?: string | null;
   lastReadAt?: string | null;
+  seriesId?: string | null;
   seriesName?: string | null;
   volumeNumber?: string | null;
+  seriesTags?: string[];
+  volumeTags?: string[];
   coverDataUrl?: string | null;
   coverUrl?: string | null;
   coverSha256?: string | null;

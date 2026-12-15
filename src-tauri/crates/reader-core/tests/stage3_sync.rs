@@ -61,6 +61,7 @@ fn scenario(adapter: &dyn ProgressSyncAdapter) {
     let b_work = b.list_works().unwrap()[0].work_id.clone();
     a.set_work_status(&a_work, WorkStatus::Reading).unwrap();
     b.set_work_status(&b_work, WorkStatus::Read).unwrap();
+    b.set_shelf_tags(&b_work, reader_core::types::ShelfTagScope::Volume, &["local".into()]).unwrap();
     a.bind_dav_source("shared", "dav-private-identifier", "shelf/book.pdf").unwrap();
     a.save_local_position("shared", position(10), None).unwrap();
     let public = a.save_dav_account(DavAccountInput {
@@ -79,6 +80,8 @@ fn scenario(adapter: &dyn ProgressSyncAdapter) {
     let b_connection = rusqlite::Connection::open(tmp.path().join("b.db")).unwrap();
     let aliases: u32 = b_connection.query_row("SELECT COUNT(*) FROM sync_aliases", [], |row| row.get(0)).unwrap();
     assert_eq!(aliases, 3);
+    assert_eq!(b.get_work(&a_work).unwrap().unwrap().volume_tags, ["local"]);
+    assert!(a.get_work(&a_work).unwrap().unwrap().volume_tags.is_empty());
     assert_eq!(a.get_work(&a_work).unwrap().unwrap().status, WorkStatus::Read);
 
     import(&mut a, "second", 'b', Some(a_work.clone()));
@@ -1379,4 +1382,111 @@ fn v1_compat_mode_and_upgrade_migration_v2_with_backup() {
         b.get_source("book-v1").unwrap().unwrap().page_turn_direction,
         PageTurnDirection::Ltr
     );
+}
+
+#[test]
+fn shelf_tags_sync_across_directory_and_webdav_carry_series_renames_and_survive_work_merges() {
+    use reader_core::sync::{
+        sync_shelf_tags_with_adapter, DirectoryShelfTagsSyncAdapter, ShelfTagsSyncAdapter,
+        WebDavShelfTagsSyncAdapter,
+    };
+    use reader_core::types::ShelfTagScope::{SeriesId, Volume};
+
+    fn run_pair(progress: &dyn ProgressSyncAdapter, tags_adapter: &dyn ShelfTagsSyncAdapter) {
+        let tmp = tempdir().unwrap();
+        let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+        let mut b = ReaderStore::open(&tmp.path().join("b.db"), None).unwrap();
+
+        import(&mut a, "vol-1", '1', None);
+        import(&mut a, "vol-2", '2', None);
+        let works = a.list_works().unwrap();
+        let w1 = works.iter().find(|w| w.editions[0].sources[0].source_id == "vol-1").unwrap().work_id.clone();
+        let w2 = works.iter().find(|w| w.editions[0].sources[0].source_id == "vol-2").unwrap().work_id.clone();
+
+        a.update_work_details(&w1, "Vol 1", "Author", "旅途", "1", None).unwrap();
+        a.update_work_details(&w2, "Vol 2", "Author", "旅途", "2", None).unwrap();
+        let sid = a.get_work(&w1).unwrap().unwrap().series_id.unwrap();
+        a.set_shelf_tags(&w1, SeriesId(sid.clone()), &["奇幻 冒險".into()]).unwrap();
+        a.set_shelf_tags(&w1, Volume, &["重讀".into()]).unwrap();
+
+        sync(&a, progress);
+        sync_shelf_tags_with_adapter(&a, progress.target_id(), tags_adapter).unwrap();
+        sync(&b, progress);
+        sync_shelf_tags_with_adapter(&b, progress.target_id(), tags_adapter).unwrap();
+
+        let b_w1 = b.get_work(&w1).unwrap().unwrap();
+        let b_w2 = b.get_work(&w2).unwrap().unwrap();
+        assert_eq!(b_w1.series_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(b_w1.series_tags, ["奇幻", "冒險"]);
+        assert_eq!(b_w2.series_tags, ["奇幻", "冒險"]);
+        assert_eq!(b_w1.volume_tags, ["重讀"]);
+
+        // Device A renames the series while Device B adds another series tag concurrently.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        a.rename_series(&sid, "旅途（文庫版）").unwrap();
+        b.set_shelf_tags(&w2, SeriesId(sid.clone()), &["奇幻".into(), "冒險".into(), "神作".into()]).unwrap();
+        sync(&a, progress);
+        sync_shelf_tags_with_adapter(&a, progress.target_id(), tags_adapter).unwrap();
+        sync(&b, progress);
+        sync_shelf_tags_with_adapter(&b, progress.target_id(), tags_adapter).unwrap();
+        sync(&a, progress);
+        sync_shelf_tags_with_adapter(&a, progress.target_id(), tags_adapter).unwrap();
+
+        for store in [&a, &b] {
+            for wid in [&w1, &w2] {
+                let w = store.get_work(wid).unwrap().unwrap();
+                assert_eq!(w.series_id.as_deref(), Some(sid.as_str()));
+                assert_eq!(w.series_name.as_deref(), Some("旅途（文庫版）"));
+                let mut sorted = w.series_tags.clone();
+                sorted.sort();
+                assert_eq!(sorted, ["冒險", "奇幻", "神作"]);
+            }
+        }
+
+        // Device B clears all volume tags on w1 -> propagates cleanly to Device A.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        b.set_shelf_tags(&w1, Volume, &[]).unwrap();
+        sync(&b, progress);
+        sync_shelf_tags_with_adapter(&b, progress.target_id(), tags_adapter).unwrap();
+        sync(&a, progress);
+        sync_shelf_tags_with_adapter(&a, progress.target_id(), tags_adapter).unwrap();
+        assert!(a.get_work(&w1).unwrap().unwrap().volume_tags.is_empty());
+
+        // P1 regression: already-synced works X and Y; B tags X, then A merges X's sole source into Y.
+        // No reconciliation alias is produced for existing sources, yet X's tags survive on Y.
+        import(&mut a, "src-x", 'x', None);
+        import(&mut a, "src-y", 'y', None);
+        let wx = a.get_source("src-x").unwrap().unwrap().work_id;
+        let wy = a.get_source("src-y").unwrap().unwrap().work_id;
+        sync(&a, progress);
+        sync_shelf_tags_with_adapter(&a, progress.target_id(), tags_adapter).unwrap();
+        sync(&b, progress);
+        sync_shelf_tags_with_adapter(&b, progress.target_id(), tags_adapter).unwrap();
+
+        b.set_shelf_tags(&wx, Volume, &["保留標籤".into()]).unwrap();
+        // Relocate src-x into wy on Device A (deleting wx on A).
+        import(&mut a, "src-x", 'x', Some(wy.clone()));
+        assert!(a.get_work(&wx).unwrap().is_none());
+
+        sync(&a, progress);
+        sync_shelf_tags_with_adapter(&a, progress.target_id(), tags_adapter).unwrap();
+        sync(&b, progress);
+        sync_shelf_tags_with_adapter(&b, progress.target_id(), tags_adapter).unwrap();
+        assert!(b.get_work(&wx).unwrap().is_none());
+        assert_eq!(b.get_work(&wy).unwrap().unwrap().volume_tags, ["保留標籤"]);
+    }
+
+    // 1. Directory backend
+    let dir_tmp = tempdir().unwrap();
+    let dir_progress = DirectorySyncAdapter::new("dir:shelf-tags", dir_tmp.path());
+    let dir_tags = DirectoryShelfTagsSyncAdapter::new(dir_tmp.path());
+    run_pair(&dir_progress, &dir_tags);
+    assert!(dir_tmp.path().join("shelf-tags/tags-v1.json").is_file());
+
+    // 2. WebDAV backend
+    let server = DavServer::new();
+    let dav_progress = WebDavSyncAdapter::new("dav:shelf-tags", client(&server));
+    let dav_tags = WebDavShelfTagsSyncAdapter::new(client(&server)).unwrap();
+    run_pair(&dav_progress, &dav_tags);
+    assert!(server.state.lock().unwrap().files.contains_key("/dav/.shuyu/shelf-tags/tags-v1.json"));
 }

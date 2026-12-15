@@ -198,6 +198,7 @@ test("mock batchImport decodes percent-encoded extensions, skips unsupported fil
     .flatMap((w) => w.editions.flatMap((e) => e.sources))
     .find((s) => s.davAccountId === accountId && s.davHref === "coastal-night-train.epub");
   assert.ok(mismatchSrc);
+  await ipc.setShelfTags(mismatchSrc.workId, "volume", ["待讀"]);
   const blocked = await ipc.cacheWebdavBook({
     accountId,
     href: "coastal-night-train.epub",
@@ -227,6 +228,7 @@ test("mock batchImport decodes percent-encoded extensions, skips unsupported fil
   assert.ok(confirmed.resolvedSourceId);
   const survivorAfterDav = allAfterDav.find((s) => s.sourceId === confirmed.resolvedSourceId);
   assert.equal(survivorAfterDav?.fileHash, inspected.inspection.fileHash);
+  assert.deepEqual(confirmed.works?.find((w) => w.workId === survivorAfterDav?.workId)?.volumeTags, ["待讀"]);
 
   // Confirmed local relink of a same-account placeholder also deduplicates into the existing source.
   const relinkImport = await ipc.batchImportWebdavRecords(accountId, null, [
