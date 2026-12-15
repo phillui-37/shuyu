@@ -23,7 +23,7 @@ const NAV_TABS: ReadonlyArray<{ key: Screen; label: string; shortLabel: string }
   { key: "webdav", label: "WebDAV 書庫", shortLabel: "WebDAV" },
   { key: "sync", label: "同步", shortLabel: "同步" },
   ...(DEV_CHECKS_ENABLED
-    ? [{ key: "stage1-checks" as const, label: "Stage 1 驗收矩陣", shortLabel: "驗收" }]
+    ? [{ key: "stage1-checks" as const, label: "除錯", shortLabel: "除錯" }]
     : []),
 ];
 
