@@ -129,7 +129,7 @@ fn describe_conflicts(
 
 fn pending_tag_destinations(tx: &Transaction<'_>, target: &str) -> Result<TagDestinations, CoreError> {
     let mut stmt = tx.prepare(
-        "SELECT c.entity_key, d.destination FROM sync_conflicts c
+        "SELECT COALESCE(d.origin_work_id, c.entity_key), d.destination FROM sync_conflicts c
          JOIN conflict_tag_destinations d USING(conflict_id) WHERE c.target_id=?1",
     )?;
     let mut destinations = TagDestinations::new();
@@ -138,6 +138,27 @@ fn pending_tag_destinations(tx: &Transaction<'_>, target: &str) -> Result<TagDes
         destinations.entry(row.get(0)?).or_default().insert(row.get(1)?);
     }
     Ok(destinations)
+}
+
+fn save_tag_destinations(
+    tx: &Transaction<'_>, conflict: &SyncConflictRecord, destinations: &TagDestinations,
+) -> Result<(), CoreError> {
+    let work_id = match (conflict.entity_kind.as_str(), conflict.field.as_str()) {
+        ("work", "entity") if conflict.remote.is_null() => Some(conflict.entity_key.as_str()),
+        ("source", "binding") => conflict.local["source"]["workId"].as_str(),
+        _ => None,
+    };
+    let Some(id) = work_id else { return Ok(()) };
+    if let Some(targets) = destinations.get(id) {
+        for destination in targets {
+            tx.execute(
+                "INSERT INTO conflict_tag_destinations (conflict_id, destination, origin_work_id)
+                 VALUES (?1, ?2, ?3)",
+                params![conflict.conflict_id, destination, id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn commit(
@@ -216,14 +237,7 @@ fn commit(
                 serde_json::to_string(&conflict.local)?, serde_json::to_string(&conflict.remote)?,
                 conflict.revision, conflict.created_at],
         )?;
-        if conflict.entity_kind == "work" && conflict.field == "entity" && conflict.remote.is_null() {
-            if let Some(targets) = destinations.get(&conflict.entity_key) {
-                for destination in targets {
-                    tx.execute("INSERT INTO conflict_tag_destinations VALUES (?1, ?2)",
-                        params![conflict.conflict_id, destination])?;
-                }
-            }
-        }
+        save_tag_destinations(&tx, conflict, &destinations)?;
     }
     tx.commit()?;
     for cover_path in deleted_covers {
@@ -582,14 +596,18 @@ pub fn resolve_sync_conflict(
     }
     set_conflict_value(&mut previous, &conflict, &conflict.remote)?;
     let mut deleted_covers = Vec::new();
+    let mut destinations = pending_tag_destinations(&tx, target_id)?;
     if choice == ConflictChoice::Remote {
         set_conflict_value(&mut after, &conflict, &conflict.remote)?;
-        let mut destinations = pending_tag_destinations(&tx, target_id)?;
         deleted_covers = apply(&tx, &before, &after, &[], &mut destinations)?;
     }
     save_baseline(&tx, target_id, &remote_revision, &previous)?;
     tx.execute("DELETE FROM sync_conflicts WHERE conflict_id=?1", [conflict_id])?;
     let remaining = load_conflicts(store, target_id)?;
+    for conflict in &remaining {
+        tx.execute("DELETE FROM conflict_tag_destinations WHERE conflict_id=?1", [&conflict.conflict_id])?;
+        save_tag_destinations(&tx, conflict, &destinations)?;
+    }
     tx.commit()?;
     for cover_path in deleted_covers {
         store.cleanup_unused_cover(Some(&cover_path));

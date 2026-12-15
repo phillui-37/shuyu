@@ -158,6 +158,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
     ensure_column(&tx, "sources", "metadata_placeholder", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&tx, "sync_attempts", "captured_json", "TEXT")?;
     ensure_column(&tx, "sync_attempts", "aliases_json", "TEXT")?;
+    ensure_column(&tx, "conflict_tag_destinations", "origin_work_id", "TEXT")?;
     ensure_column(&tx, "sync_conflicts", "remote_revision", "TEXT")?;
     if !had_purpose {
         migrate_legacy_shared_accounts(&tx)?;

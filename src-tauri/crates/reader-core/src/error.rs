@@ -120,6 +120,7 @@ impl CoreError {
             Self::UnsupportedPage { .. } => "unsupportedPage",
             Self::MissingRequiredField { .. } => "missingRequiredField",
             Self::NotFound(_) => "notFound",
+            Self::ShelfTagsChanged => "shelfTagsChanged",
             Self::BlankWorkTitle => "blankWorkTitle",
             Self::InvalidEnumValue { .. } => "invalidEnumValue",
             Self::UnsupportedFormat { .. } => "unsupportedFormat",

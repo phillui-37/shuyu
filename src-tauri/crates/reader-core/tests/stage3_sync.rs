@@ -859,8 +859,9 @@ fn remote_merge_preserves_local_volume_tags_without_a_work_alias() {
     sync(&b, &adapter);
 
     let original_form = ["on y".into(), "shared".into()];
-    assert!(matches!(b.set_shelf_tags(&y, Volume, &original_form, &original_form),
-        Err(CoreError::ShelfTagsChanged)));
+    let error = b.set_shelf_tags(&y, Volume, &original_form, &original_form).unwrap_err();
+    assert!(matches!(error, CoreError::ShelfTagsChanged));
+    assert_eq!(error.error_code(), "shelfTagsChanged");
     assert!(b.get_work(&x).unwrap().is_none());
     assert_eq!(b.get_source("x").unwrap().unwrap().work_id, y);
     assert_eq!(b.get_work(&y).unwrap().unwrap().volume_tags, ["on y", "shared", "from x"]);
@@ -870,6 +871,15 @@ fn remote_merge_preserves_local_volume_tags_without_a_work_alias() {
 
 #[test]
 fn resolving_remote_work_deletion_after_restart_transfers_volume_tags() {
+    resolve_pending_tag_merge(false);
+}
+
+#[test]
+fn pending_volume_tags_follow_a_second_remote_merge() {
+    resolve_pending_tag_merge(true);
+}
+
+fn resolve_pending_tag_merge(chain: bool) {
     use reader_core::types::ShelfTagScope::Volume;
     let tmp = tempdir().unwrap();
     let adapter = DirectorySyncAdapter::new("dir:conflict", tmp.path().join("sync"));
@@ -887,17 +897,30 @@ fn resolving_remote_work_deletion_after_restart_transfers_volume_tags() {
     b.set_work_status(&x, WorkStatus::Read).unwrap();
     import(&mut a, "x", 'a', Some(y.clone()));
     sync(&a, &adapter);
-    let result = sync_with_adapter(&b, &adapter, "b").unwrap();
-    let conflict = result.conflicts.iter().find(|c| c.entity_key == x && c.field == "entity").unwrap();
+    let mut result = sync_with_adapter(&b, &adapter, "b").unwrap();
+    assert!(result.conflicts.iter().any(|c| c.entity_key == x && c.field == "entity"));
     assert_eq!(b.get_source("x").unwrap().unwrap().work_id, y);
     assert!(b.get_work(&y).unwrap().unwrap().volume_tags.is_empty());
+    let destination = if chain {
+        import(&mut a, "z", 'c', None);
+        let z = a.get_source("z").unwrap().unwrap().work_id;
+        import(&mut a, "x", 'a', Some(z.clone()));
+        import(&mut a, "y", 'b', Some(z.clone()));
+        sync(&a, &adapter);
+        result = sync_with_adapter(&b, &adapter, "b").unwrap();
+        assert!(b.get_work(&y).unwrap().is_none());
+        z
+    } else {
+        y
+    };
+    let conflict = result.conflicts.iter().find(|c| c.entity_key == x && c.field == "entity").unwrap();
     drop(b);
 
     let b = ReaderStore::open(&path, None).unwrap();
     resolve_sync_conflict(&b, adapter.target_id(), &conflict.conflict_id,
         &conflict.revision, ConflictChoice::Remote).unwrap();
     assert!(b.get_work(&x).unwrap().is_none());
-    assert_eq!(b.get_work(&y).unwrap().unwrap().volume_tags, ["from x"]);
+    assert_eq!(b.get_work(&destination).unwrap().unwrap().volume_tags, ["from x"]);
 }
 
 #[test]
@@ -931,6 +954,45 @@ fn remote_source_moves_do_not_copy_tags_from_a_retained_or_split_work() {
     let works = b.list_works().unwrap();
     assert_eq!(works.len(), 2);
     assert!(works.iter().all(|work| work.volume_tags.is_empty()));
+}
+
+#[test]
+fn resolving_a_split_binding_preserves_the_earlier_destination_for_uniqueness() {
+    use reader_core::types::ShelfTagScope::Volume;
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:split-conflict", tmp.path().join("sync"));
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let path = tmp.path().join("b.db");
+    let mut b = ReaderStore::open(&path, None).unwrap();
+    import(&mut a, "first", 'a', None);
+    let original = a.get_source("first").unwrap().unwrap().work_id;
+    import(&mut a, "second", 'b', Some(original.clone()));
+    import(&mut a, "y", 'c', None);
+    import(&mut a, "z", 'd', None);
+    let y = a.get_source("y").unwrap().unwrap().work_id;
+    let z = a.get_source("z").unwrap().unwrap().work_id;
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    b.set_shelf_tags(&original, Volume, &["local".into()], &[]).unwrap();
+    b.bind_dav_source("second", "books", "shelf/second.pdf").unwrap();
+    import(&mut a, "first", 'a', Some(y.clone()));
+    import(&mut a, "second", 'b', Some(z.clone()));
+    sync(&a, &adapter);
+    let result = sync_with_adapter(&b, &adapter, "b").unwrap();
+    assert_eq!(result.conflicts.len(), 1);
+    let binding = result.conflicts.iter().find(|c| c.entity_key == "second" && c.field == "binding").unwrap();
+    assert_eq!(b.get_source("first").unwrap().unwrap().work_id, y);
+    assert_eq!(b.get_source("second").unwrap().unwrap().work_id, original);
+    drop(b);
+
+    let b = ReaderStore::open(&path, None).unwrap();
+    resolve_sync_conflict(&b, adapter.target_id(), &binding.conflict_id,
+        &binding.revision, ConflictChoice::Remote).unwrap();
+    assert!(b.get_work(&original).unwrap().is_none());
+    assert_eq!(b.get_source("second").unwrap().unwrap().work_id, z);
+    for id in [y, z] {
+        assert!(b.get_work(&id).unwrap().unwrap().volume_tags.is_empty());
+    }
 }
 
 #[test]

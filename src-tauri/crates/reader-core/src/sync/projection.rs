@@ -241,6 +241,25 @@ pub(super) fn apply(
     for id in before.editions.keys().filter(|id| after.editions.get(*id).is_none_or(|edition| edition.deleted)) {
         tx.execute("DELETE FROM editions WHERE edition_id=?1", [id])?;
     }
+    // A pending merge can outlive its destination. Follow moves through deleted
+    // works before either transferring tags or saving candidates for the next sync.
+    let redirects: TagDestinations = tag_destinations.iter()
+        .filter(|(id, _)| after.works.get(*id).is_none_or(|work| work.deleted))
+        .map(|(id, targets)| (id.clone(), targets.clone()))
+        .collect();
+    for targets in tag_destinations.values_mut() {
+        let mut pending = std::mem::take(targets);
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop_first() {
+            if let Some(next) = redirects.get(&id) {
+                if visited.insert(id) {
+                    pending.extend(next.iter().cloned());
+                }
+            } else {
+                targets.insert(id);
+            }
+        }
+    }
     for id in before.works.keys().filter(|id| after.works.get(*id).is_none_or(|work| work.deleted)) {
         // Transfer local tags before the cascade only when the destination is unambiguous.
         if let Some(target) = tag_destinations.get(id.as_str())
