@@ -467,7 +467,29 @@ export interface CachedBookEntry extends DavBinding {
   path: string;
   cachedAt: string;
   lastVerifiedAt: string | null;
+  lastAccessedAt?: string | null;
   stale: boolean;
+}
+
+export interface BookCacheStatus {
+  totalBytes: number;
+  blobCount: number;
+  entryCount: number;
+  maxBytes: number | null;
+}
+
+export interface BookCachePruneReport {
+  removedEntries: number;
+  removedBlobs: number;
+  freedBytes: number;
+  affectedSourceIds: string[];
+  exceedsLimit: boolean;
+  status: BookCacheStatus;
+}
+
+export interface BookCacheMutationResponse {
+  report: BookCachePruneReport;
+  works: WorkSummary[];
 }
 
 export interface CacheWebDavBookResponse extends LocalInspectionResponse, RecoveryPreview {
@@ -475,6 +497,7 @@ export interface CacheWebDavBookResponse extends LocalInspectionResponse, Recove
   cached: { entry: CachedBookEntry; refreshError: string | null };
   works?: WorkSummary[];
   contentChanged: boolean;
+  cachePrune?: BookCachePruneReport | null;
 }
 
 export interface BookCacheProgress extends DavBinding {

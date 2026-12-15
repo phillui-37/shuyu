@@ -647,6 +647,9 @@ pub fn open_local_book(
 ) -> Result<LocalBookOpenResult, String> {
     let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
     let res = open_local_book_inner(&mut store, &source_id, None)?;
+    if !res.file_missing {
+        let _ = adapter.book_cache.touch_accessed_by_path(&store, Path::new(&res.source.url));
+    }
     drop(store);
     if let Some(manifest) = res.epub.clone() {
         adapter.cache_epub_manifest(
@@ -669,6 +672,7 @@ pub async fn relink_local_source_file(
     adapter: State<'_, BackendAdapter>,
 ) -> Result<LocalBookOpenResult, String> {
     let sid_for_cache = source_id.clone();
+    let cache = adapter.book_cache.clone();
     let res = stage3::run(&adapter, move |mut store, _| {
         let confirmation = RecoveryConfirmation {
             confirmed: confirm_changed.unwrap_or(false),
@@ -680,7 +684,11 @@ pub async fn relink_local_source_file(
             expected_etag: None,
             expected_size: None,
         };
-        relink_local_source(&mut store, &source_id, &new_path, confirmation)
+        let opened = relink_local_source(&mut store, &source_id, &new_path, confirmation)?;
+        if !opened.file_missing {
+            let _ = cache.touch_accessed_by_path(&store, Path::new(&opened.source.url));
+        }
+        Ok(opened)
     })
     .await?;
     adapter.invalidate_epub_cache(&sid_for_cache);

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,29 @@ pub struct CachedBookEntry {
     pub path: PathBuf,
     pub cached_at: String,
     pub last_verified_at: Option<String>,
+    #[serde(default)]
+    pub last_accessed_at: Option<String>,
     pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookCacheStatus {
+    pub total_bytes: u64,
+    pub blob_count: usize,
+    pub entry_count: usize,
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookCachePruneReport {
+    pub removed_entries: usize,
+    pub removed_blobs: usize,
+    pub freed_bytes: u64,
+    pub affected_source_ids: Vec<String>,
+    pub exceeds_limit: bool,
+    pub status: BookCacheStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +100,22 @@ impl BookCache {
         Ok(cache)
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn relative_name_for_path(&self, file_path: &Path) -> Option<String> {
+        if file_path.parent() != Some(self.root.as_path()) {
+            return None;
+        }
+        let name = file_path.file_name()?.to_str()?;
+        let ext = file_path.extension()?.to_str()?;
+        if !matches!(ext, "epub" | "pdf" | "txt") {
+            return None;
+        }
+        Some(name.to_owned())
+    }
+
     // Serialize opening a new part and acquiring its lock with orphan scanning.
     fn lock_parts_directory(&self) -> Result<File, CoreError> {
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -114,10 +152,10 @@ impl BookCache {
         &self, store: &ReaderStore, account_id: &str,
     ) -> Result<HashMap<String, CachedBookEntry>, CoreError> {
         let mut stmt = store.conn.prepare(
-            "SELECT etag,sha256,size,relative_path,cached_at,last_verified_at,stale,href
+            "SELECT etag,sha256,size,relative_path,cached_at,last_verified_at,stale,last_accessed_at,href
              FROM book_cache WHERE account_id=?1",
         )?;
-        let rows = stmt.query_map([account_id], |row| self.cached_entry(row, account_id, row.get(7)?))?;
+        let rows = stmt.query_map([account_id], |row| self.cached_entry(row, account_id, row.get(8)?))?;
         let mut entries = HashMap::new();
         for row in rows {
             let entry = row?;
@@ -138,6 +176,7 @@ impl BookCache {
             account_id: account_id.into(), href, etag: row.get(0)?,
             sha256: row.get(1)?, size: row.get(2)?, path: self.root.join(name),
             cached_at: row.get(4)?, last_verified_at: row.get(5)?, stale: row.get(6)?,
+            last_accessed_at: row.get(7)?,
         })
     }
 
@@ -156,7 +195,7 @@ impl BookCache {
         }
         let href = href.trim_start_matches('/');
         let entry = store.conn.query_row(
-            "SELECT etag,sha256,size,relative_path,cached_at,last_verified_at,stale
+            "SELECT etag,sha256,size,relative_path,cached_at,last_verified_at,stale,last_accessed_at
              FROM book_cache WHERE account_id=?1 AND href=?2",
             params![account_id, href],
             |row| self.cached_entry(row, account_id, href.into()),
@@ -223,7 +262,14 @@ impl BookCache {
         initial.commit()?;
         if let Some(entry) = &previous {
             if !force_refresh && !entry.stale && matches_validators(entry) {
-                return Ok(CacheResult { entry: entry.clone(), refresh_error: None });
+                let accessed = now_utc_iso();
+                let _ = store.conn.execute(
+                    "UPDATE book_cache SET last_accessed_at=?1 WHERE account_id=?2 AND href=?3",
+                    params![accessed, account_id, href],
+                );
+                let mut hit = entry.clone();
+                hit.last_accessed_at = Some(accessed);
+                return Ok(CacheResult { entry: hit, refresh_error: None });
             }
         }
 
@@ -309,18 +355,19 @@ impl BookCache {
             drop(writer.file);
             let now = now_utc_iso();
             tx.execute(
-                "INSERT INTO book_cache(account_id,href,etag,sha256,size,relative_path,cached_at,last_verified_at,stale)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7,0)
+                "INSERT INTO book_cache(account_id,href,etag,sha256,size,relative_path,cached_at,last_verified_at,last_accessed_at,stale)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?7,0)
                  ON CONFLICT(account_id,href) DO UPDATE SET etag=excluded.etag,sha256=excluded.sha256,
                    size=excluded.size,relative_path=excluded.relative_path,cached_at=excluded.cached_at,
-                   last_verified_at=excluded.last_verified_at,stale=0,generation=book_cache.generation+1",
+                   last_verified_at=excluded.last_verified_at,last_accessed_at=excluded.last_accessed_at,
+                   stale=0,generation=book_cache.generation+1",
                 params![account_id, href, meta.etag, sha256, meta.received_bytes, name, now],
             )?;
             tx.commit()?;
             Ok(CachedBookEntry {
                 account_id: account_id.into(), href: href.into(), etag: meta.etag, sha256,
-                size: meta.received_bytes, path, cached_at: now.clone(), last_verified_at: Some(now),
-                stale: false,
+                size: meta.received_bytes, path, cached_at: now.clone(), last_verified_at: Some(now.clone()),
+                last_accessed_at: Some(now), stale: false,
             })
         };
 
@@ -348,6 +395,390 @@ impl BookCache {
             }
             (Err(error), _) => Err(error),
         }
+    }
+
+    pub fn touch_accessed(
+        &self, store: &ReaderStore, account_id: &str, href: &str,
+    ) -> Result<bool, CoreError> {
+        if !safe_relative(href) {
+            return Err(CoreError::InvalidDavPath);
+        }
+        let href = href.trim_start_matches('/');
+        let updated = store.conn.execute(
+            "UPDATE book_cache SET last_accessed_at=?1 WHERE account_id=?2 AND href=?3",
+            params![now_utc_iso(), account_id, href],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn touch_accessed_by_path(
+        &self, store: &ReaderStore, file_path: &Path,
+    ) -> Result<bool, CoreError> {
+        let Some(name) = self.relative_name_for_path(file_path) else {
+            return Ok(false);
+        };
+        let updated = store.conn.execute(
+            "UPDATE book_cache SET last_accessed_at=?1 WHERE relative_path=?2",
+            params![now_utc_iso(), name],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn status(&self, store: &ReaderStore) -> Result<BookCacheStatus, CoreError> {
+        let max_bytes = store.book_cache_max_bytes()?;
+        let mut stmt = store.conn.prepare(
+            "SELECT relative_path, sha256, size FROM book_cache",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        })?;
+        let mut unique_blobs: HashMap<String, u64> = HashMap::new();
+        let mut entry_count = 0usize;
+        for row in rows {
+            let (relative_path, sha256, size) = row?;
+            let path = self.root.join(&relative_path);
+            let valid = path.parent() == Some(self.root.as_path())
+                && path.extension().and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| matches!(ext, "epub" | "pdf" | "txt"))
+                && path.file_stem().is_some_and(|stem| stem == sha256.as_str());
+            if !valid {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() {
+                    entry_count += 1;
+                    unique_blobs.entry(relative_path).or_insert_with(|| {
+                        if meta.len() > 0 { meta.len() } else { size }
+                    });
+                }
+            }
+        }
+        let total_bytes = unique_blobs.values().copied().sum();
+        Ok(BookCacheStatus {
+            total_bytes,
+            blob_count: unique_blobs.len(),
+            entry_count,
+            max_bytes,
+        })
+    }
+
+    fn protected_relative_names(&self, protected_paths: &[PathBuf]) -> HashSet<String> {
+        protected_paths
+            .iter()
+            .filter_map(|path| self.relative_name_for_path(path))
+            .collect()
+    }
+
+    fn mark_sources_missing_for_blobs(
+        &self,
+        tx: &Transaction<'_>,
+        removed_relative_names: &HashSet<String>,
+    ) -> Result<Vec<String>, CoreError> {
+        if removed_relative_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = tx.prepare(
+            "SELECT source_id, url FROM sources WHERE content_missing = 0 AND url <> ''",
+        )?;
+        let candidates: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let mut affected = Vec::new();
+        for (source_id, url) in candidates {
+            if self
+                .relative_name_for_path(Path::new(&url))
+                .is_some_and(|name| removed_relative_names.contains(&name))
+            {
+                // Device-local availability flip only; do not bump updated_at or synced fields.
+                tx.execute(
+                    "UPDATE sources SET content_missing = 1 WHERE source_id = ?1",
+                    [&source_id],
+                )?;
+                affected.push(source_id);
+            }
+        }
+        Ok(affected)
+    }
+
+    fn unlink_blob(&self, relative_name: &str) -> Result<Option<u64>, CoreError> {
+        let path = self.root.join(relative_name);
+        if path.parent() != Some(self.root.as_path()) {
+            return Ok(None);
+        }
+        let len = fs::metadata(&path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(Some(len)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn prune_orphan_blobs_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        protected: &HashSet<String>,
+    ) -> Result<(usize, u64), CoreError> {
+        let mut referenced: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT DISTINCT relative_path FROM book_cache")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                referenced.insert(row?);
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT url FROM sources WHERE content_missing = 0 AND url <> ''",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let url = row?;
+                if let Some(name) = self.relative_name_for_path(Path::new(&url)) {
+                    referenced.insert(name);
+                }
+            }
+        }
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            let Some(name) = self.relative_name_for_path(&path) else {
+                continue;
+            };
+            if referenced.contains(&name) || protected.contains(&name) {
+                continue;
+            }
+            if let Some(bytes) = self.unlink_blob(&name)? {
+                removed += 1;
+                freed = freed.saturating_add(bytes);
+            }
+        }
+        Ok((removed, freed))
+    }
+
+    pub fn clear_entry(
+        &self,
+        store: &ReaderStore,
+        account_id: &str,
+        href: &str,
+        protected_paths: &[PathBuf],
+    ) -> Result<BookCachePruneReport, CoreError> {
+        if !safe_relative(href) {
+            return Err(CoreError::InvalidDavPath);
+        }
+        let href = href.trim_start_matches('/');
+        let protected = self.protected_relative_names(protected_paths);
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+        let existing: Option<(String, u64)> = tx
+            .query_row(
+                "SELECT relative_path, size FROM book_cache WHERE account_id=?1 AND href=?2",
+                params![account_id, href],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((relative_path, _recorded_size)) = existing else {
+            tx.commit()?;
+            let status = self.status(store)?;
+            let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+            return Ok(BookCachePruneReport {
+                removed_entries: 0,
+                removed_blobs: 0,
+                freed_bytes: 0,
+                affected_source_ids: Vec::new(),
+                exceeds_limit,
+                status,
+            });
+        };
+        if protected.contains(&relative_path) {
+            return Err(CoreError::PreconditionFailed);
+        }
+        let removed_entries = tx.execute(
+            "DELETE FROM book_cache WHERE account_id=?1 AND href=?2",
+            params![account_id, href],
+        )?;
+        let remaining_refs: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM book_cache WHERE relative_path=?1",
+            [&relative_path],
+            |row| row.get(0),
+        )?;
+        let (removed_blobs, freed_bytes, affected_source_ids) = if remaining_refs == 0 {
+            let mut removed_set = HashSet::new();
+            removed_set.insert(relative_path.clone());
+            let affected = self.mark_sources_missing_for_blobs(&tx, &removed_set)?;
+            // Unlink under the Immediate writer lock so concurrent ensure_cached cannot publish
+            // the same SHA-256 blob between commit and unlink.
+            match self.unlink_blob(&relative_path)? {
+                Some(bytes) => (1, bytes, affected),
+                None => (0, 0, affected),
+            }
+        } else {
+            (0, 0, Vec::new())
+        };
+        tx.commit()?;
+
+        let status = self.status(store)?;
+        let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+        Ok(BookCachePruneReport {
+            removed_entries,
+            removed_blobs,
+            freed_bytes,
+            affected_source_ids,
+            exceeds_limit,
+            status,
+        })
+    }
+
+    pub fn clear_all(
+        &self,
+        store: &ReaderStore,
+        protected_paths: &[PathBuf],
+    ) -> Result<BookCachePruneReport, CoreError> {
+        let protected = self.protected_relative_names(protected_paths);
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+        let all_rows: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare("SELECT account_id, href, relative_path FROM book_cache")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            mapped.collect::<Result<_, _>>()?
+        };
+        let mut removed_entries = 0usize;
+        let mut removed_rel_names: HashSet<String> = HashSet::new();
+        for (account_id, href, rel_name) in all_rows {
+            if protected.contains(&rel_name) {
+                continue;
+            }
+            removed_entries += tx.execute(
+                "DELETE FROM book_cache WHERE account_id=?1 AND href=?2",
+                params![account_id, href],
+            )?;
+            removed_rel_names.insert(rel_name);
+        }
+        let affected_source_ids = self.mark_sources_missing_for_blobs(&tx, &removed_rel_names)?;
+
+        let mut removed_blobs = 0usize;
+        let mut freed_bytes = 0u64;
+        for rel_name in &removed_rel_names {
+            if let Some(bytes) = self.unlink_blob(rel_name)? {
+                removed_blobs += 1;
+                freed_bytes = freed_bytes.saturating_add(bytes);
+            }
+        }
+        let (orphan_blobs, orphan_bytes) = self.prune_orphan_blobs_in_tx(&tx, &protected)?;
+        removed_blobs += orphan_blobs;
+        freed_bytes = freed_bytes.saturating_add(orphan_bytes);
+        tx.commit()?;
+
+        let status = self.status(store)?;
+        let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+        Ok(BookCachePruneReport {
+            removed_entries,
+            removed_blobs,
+            freed_bytes,
+            affected_source_ids,
+            exceeds_limit,
+            status,
+        })
+    }
+
+    pub fn enforce_capacity(
+        &self,
+        store: &ReaderStore,
+        pinned_paths: &[PathBuf],
+    ) -> Result<BookCachePruneReport, CoreError> {
+        let Some(max_bytes) = store.book_cache_max_bytes()? else {
+            let status = self.status(store)?;
+            return Ok(BookCachePruneReport {
+                removed_entries: 0,
+                removed_blobs: 0,
+                freed_bytes: 0,
+                affected_source_ids: Vec::new(),
+                exceeds_limit: false,
+                status,
+            });
+        };
+
+        let pinned = self.protected_relative_names(pinned_paths);
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+        let (orphan_blobs, orphan_bytes) = self.prune_orphan_blobs_in_tx(&tx, &pinned)?;
+        let grouped: Vec<(String, String, String, u64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT relative_path,
+                        MAX(COALESCE(last_accessed_at, cached_at)) AS last_used,
+                        MIN(cached_at) AS first_cached,
+                        MAX(size) AS recorded_size
+                 FROM book_cache
+                 GROUP BY relative_path
+                 ORDER BY last_used ASC, first_cached ASC, relative_path ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u64>(3)?,
+                ))
+            })?;
+            mapped.collect::<Result<_, _>>()?
+        };
+
+        let mut blob_sizes: Vec<(String, u64)> = Vec::with_capacity(grouped.len());
+        let mut total_bytes = 0u64;
+        for (rel_name, _last_used, _first_cached, recorded_size) in grouped {
+            let path = self.root.join(&rel_name);
+            let disk_len = fs::metadata(&path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
+            let effective_len = if disk_len > 0 { disk_len } else { recorded_size };
+            if disk_len > 0 {
+                total_bytes = total_bytes.saturating_add(effective_len);
+                blob_sizes.push((rel_name, effective_len));
+            }
+        }
+
+        let mut removed_entries = 0usize;
+        let mut to_unlink: HashSet<String> = HashSet::new();
+        for (rel_name, size) in blob_sizes {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if pinned.contains(&rel_name) {
+                continue;
+            }
+            removed_entries += tx.execute(
+                "DELETE FROM book_cache WHERE relative_path=?1",
+                [&rel_name],
+            )?;
+            to_unlink.insert(rel_name);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+        let affected_source_ids = self.mark_sources_missing_for_blobs(&tx, &to_unlink)?;
+
+        let mut removed_blobs = orphan_blobs;
+        let mut freed_bytes = orphan_bytes;
+        for rel_name in &to_unlink {
+            if let Some(bytes) = self.unlink_blob(rel_name)? {
+                removed_blobs += 1;
+                freed_bytes = freed_bytes.saturating_add(bytes);
+            }
+        }
+        tx.commit()?;
+
+        let status = self.status(store)?;
+        let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
+        Ok(BookCachePruneReport {
+            removed_entries,
+            removed_blobs,
+            freed_bytes,
+            affected_source_ids,
+            exceeds_limit,
+            status,
+        })
     }
 }
 

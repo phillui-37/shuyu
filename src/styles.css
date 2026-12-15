@@ -960,6 +960,10 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
 .dav-transfer { flex-basis: 100%; }
 .cache-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 8px; }
 .cache-progress progress { width: clamp(100px, 30vw, 240px); accent-color: var(--accent); }
+.cache-summary-row { flex-wrap: wrap; gap: 6px 12px; }
+.cache-limit-row { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; margin-top: 10px; }
+.cache-limit-row label { display: flex; flex-direction: column; gap: 4px; flex: 1 1 11rem; min-width: 0; }
+.cache-limit-row select, .cache-limit-row input { min-width: 0; }
 .sync-summary, .conflict-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .sync-summary { margin: 0 0 20px; }
 .sync-summary > div, .conflict-column { padding: 12px; border-top: 1px solid var(--rule); }

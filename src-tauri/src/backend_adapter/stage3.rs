@@ -1,5 +1,5 @@
 use super::{find_candidates, recover_source, BackendAdapter, RecoveryConfirmation};
-use reader_core::cache::CacheResult;
+use reader_core::cache::{BookCache, BookCachePruneReport, BookCacheStatus, CacheResult};
 use reader_core::sync::{
     self, ConflictChoice, DirectoryShelfTagsSyncAdapter, DirectorySyncAdapter,
     DirectoryThumbnailSyncAdapter, SyncOutcome, SyncStateSummary, UpgradeMigrationOutcome,
@@ -304,6 +304,108 @@ pub struct CacheWebDavBookResponse {
     source_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolved_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_prune: Option<BookCachePruneReport>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookCacheMutationResponse {
+    report: BookCachePruneReport,
+    works: Vec<WorkSummary>,
+}
+
+fn protected_paths_for_source(
+    store: &ReaderStore,
+    cache: &BookCache,
+    active_source_id: Option<&str>,
+) -> Result<Vec<PathBuf>, CoreError> {
+    let Some(source_id) = active_source_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let Some(source) = store.get_source(source_id)? else {
+        return Ok(Vec::new());
+    };
+    let path = PathBuf::from(&source.url);
+    if cache.relative_name_for_path(&path).is_some() {
+        Ok(vec![path])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn get_book_cache_status(
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheStatus, String> {
+    let cache = adapter.book_cache.clone();
+    run(&adapter, move |store, _| cache.status(&store).map_err(ipc_error)).await
+}
+
+#[tauri::command]
+pub async fn set_book_cache_limit(
+    max_bytes: Option<u64>,
+    active_source_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheMutationResponse, String> {
+    let cache = adapter.book_cache.clone();
+    let response = run(&adapter, move |store, _| {
+        store.set_book_cache_max_bytes(max_bytes).map_err(ipc_error)?;
+        let protected = protected_paths_for_source(&store, &cache, active_source_id.as_deref())
+            .map_err(ipc_error)?;
+        let report = cache.enforce_capacity(&store, &protected).map_err(ipc_error)?;
+        let works = store.list_works().map_err(ipc_error)?;
+        Ok(BookCacheMutationResponse { report, works })
+    })
+    .await?;
+    for source_id in &response.report.affected_source_ids {
+        adapter.invalidate_epub_cache(source_id);
+    }
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn clear_book_cache_entry(
+    account_id: String,
+    href: String,
+    active_source_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheMutationResponse, String> {
+    let cache = adapter.book_cache.clone();
+    let response = run(&adapter, move |store, _| {
+        let protected = protected_paths_for_source(&store, &cache, active_source_id.as_deref())
+            .map_err(ipc_error)?;
+        let report = cache
+            .clear_entry(&store, &account_id, &href, &protected)
+            .map_err(ipc_error)?;
+        let works = store.list_works().map_err(ipc_error)?;
+        Ok(BookCacheMutationResponse { report, works })
+    })
+    .await?;
+    for source_id in &response.report.affected_source_ids {
+        adapter.invalidate_epub_cache(source_id);
+    }
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn clear_all_book_cache(
+    active_source_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheMutationResponse, String> {
+    let cache = adapter.book_cache.clone();
+    let response = run(&adapter, move |store, _| {
+        let protected = protected_paths_for_source(&store, &cache, active_source_id.as_deref())
+            .map_err(ipc_error)?;
+        let report = cache.clear_all(&store, &protected).map_err(ipc_error)?;
+        let works = store.list_works().map_err(ipc_error)?;
+        Ok(BookCacheMutationResponse { report, works })
+    })
+    .await?;
+    for source_id in &response.report.affected_source_ids {
+        adapter.invalidate_epub_cache(source_id);
+    }
+    Ok(response)
 }
 
 fn resolve_transfer_guards<'a>(
@@ -425,7 +527,7 @@ pub async fn cache_webdav_book(
             inspection.file_name = name;
         }
         let candidates = find_candidates(&inspection, &store).map_err(ipc_error)?;
-        let (content_changed, preview, works, resolved_source_id) = if let Some(id) = source_id {
+        let (content_changed, preview, mut works_needed, resolved_source_id) = if let Some(id) = source_id {
             let recovery = recover_source(
                 &mut store, &id, &inspection, Some((&worker_account, &cached.entry.href)),
                 RecoveryConfirmation {
@@ -439,12 +541,21 @@ pub async fn cache_webdav_book(
                     expected_size,
                 },
             )?;
-            let works = if recovery.preview.is_none() {
-                Some(store.list_works().map_err(ipc_error)?)
-            } else { None };
-            (recovery.mismatch, recovery.preview, works, Some(recovery.resolved_source_id))
+            let no_preview = recovery.preview.is_none();
+            (recovery.mismatch, recovery.preview, no_preview, Some(recovery.resolved_source_id))
         } else {
-            (false, None, None, None)
+            (false, None, false, None)
+        };
+        let cache_prune = cache
+            .enforce_capacity(&store, &[cached.entry.path.clone()])
+            .map_err(ipc_error)?;
+        if !cache_prune.affected_source_ids.is_empty() {
+            works_needed = true;
+        }
+        let works = if works_needed {
+            Some(store.list_works().map_err(ipc_error)?)
+        } else {
+            None
         };
         let confirmation_required = preview.is_some();
         let (mismatch_reason, source_revision) = preview.unzip();
@@ -453,10 +564,16 @@ pub async fn cache_webdav_book(
             cached, inspected: LocalInspectionResponse { inspection, candidates }, works, content_changed,
             confirmation_required, mismatch_reason, source_revision,
             resolved_source_id: if confirmation_required { None } else { resolved_source_id },
+            cache_prune: Some(cache_prune),
         })
     }).await;
     match &result {
         Ok(result) => {
+            if let Some(prune) = &result.cache_prune {
+                for sid in &prune.affected_source_ids {
+                    adapter.invalidate_epub_cache(sid);
+                }
+            }
             let entry = &result.cached.entry;
             progress(if entry.stale { "stale" } else { "ready" }, entry.size, Some(entry.size));
         }

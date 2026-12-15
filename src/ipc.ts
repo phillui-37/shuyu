@@ -6,7 +6,9 @@ import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   BatteryStatus,
+  BookCacheMutationResponse,
   BookCacheProgress,
+  BookCacheStatus,
   CacheWebDavBookInput,
   RecoveryConfirmation,
   CacheWebDavBookResponse,
@@ -141,6 +143,10 @@ interface CommandMap {
     result: DavBatchImportResponse;
   };
   cache_webdav_book: { args: CacheWebDavBookInput; result: CacheWebDavBookResponse };
+  get_book_cache_status: { args: undefined; result: BookCacheStatus };
+  set_book_cache_limit: { args: { maxBytes: number | null; activeSourceId?: string | null }; result: BookCacheMutationResponse };
+  clear_book_cache_entry: { args: { accountId: string; href: string; activeSourceId?: string | null }; result: BookCacheMutationResponse };
+  clear_all_book_cache: { args: { activeSourceId?: string | null }; result: BookCacheMutationResponse };
   get_sync_state: { args: { targetId: string }; result: SyncStateSummary };
   set_sync_offline: { args: { offline: boolean; targetId?: string | null }; result: SyncStateSummary };
   set_sync_schema_version: { args: { schemaVersion: number; targetId?: string | null }; result: SyncStateSummary };
@@ -250,6 +256,13 @@ export const ipc = {
     expectedGeneration?: number | null,
   ) => call("batch_import_webdav_records", { accountId, dirHref, entries, expectedGeneration }),
   cacheWebdavBook: (input: CacheWebDavBookInput) => call("cache_webdav_book", input),
+  getBookCacheStatus: () => call("get_book_cache_status", undefined),
+  setBookCacheLimit: (maxBytes: number | null, activeSourceId?: string | null) =>
+    call("set_book_cache_limit", { maxBytes, activeSourceId: activeSourceId ?? null }),
+  clearBookCacheEntry: (accountId: string, href: string, activeSourceId?: string | null) =>
+    call("clear_book_cache_entry", { accountId, href, activeSourceId: activeSourceId ?? null }),
+  clearAllBookCache: (activeSourceId?: string | null) =>
+    call("clear_all_book_cache", { activeSourceId: activeSourceId ?? null }),
   getSyncState: (targetId: string) => call("get_sync_state", { targetId }),
   setSyncOffline: (offline: boolean, targetId?: string | null) =>
     call("set_sync_offline", { offline, targetId }),

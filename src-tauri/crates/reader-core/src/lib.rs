@@ -10,6 +10,7 @@ pub mod types;
 pub mod update;
 pub mod webdav;
 
+pub use cache::{BookCache, BookCachePruneReport, BookCacheStatus, CacheResult, CachedBookEntry};
 pub use error::CoreError;
 pub use store::{
     cover_extension_for_mime, cover_mime_for_extension, is_valid_sha256_hex, parse_cover_filename,

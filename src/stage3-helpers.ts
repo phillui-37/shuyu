@@ -1,4 +1,4 @@
-import type { BookCacheProgress, CachedBookEntry, DavDirectoryEntry, RecoveryConfirmation, RecoveryPreview, SyncConflictRecord } from "./types.ts";
+import type { BookCacheProgress, CachedBookEntry, DavAccountPublic, DavDirectoryEntry, RecoveryConfirmation, RecoveryPreview, SourceRecord, SyncConflictRecord } from "./types.ts";
 
 export const NEXTCLOUD_URL_PLACEHOLDER = "https://cloud.example.com/";
 export const DEFAULT_SYNC_HREF = "/.shuyu/progress-v1.json";
@@ -167,6 +167,34 @@ export function applyDavCacheResult(entry: DavDirectoryEntry, cached: CachedBook
 }
 
 export const OFFLINE_BOOK_NOTICE = "正在開啟離線快取副本，內容可能並非最新版本。";
+
+export function formatCacheBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function formatOversizedCacheWarning(
+  fileSizeBytes: number,
+  maxBytes: number,
+  evictedBlobs = 0,
+): string {
+  const suffix = evictedBlobs > 0
+    ? `，已保留此書並自動清除 ${evictedBlobs} 個較舊快取。`
+    : "，已暫時保留此書供閱讀。";
+  return `此書檔大小（${formatCacheBytes(fileSizeBytes)}）超過快取上限（${formatCacheBytes(maxBytes)}）${suffix}`;
+}
+
+export function canAutoRedownloadMissingSource(
+  source: Pick<SourceRecord, "contentMissing" | "davAccountId" | "davHref">,
+  bookAccounts: ReadonlyArray<Pick<DavAccountPublic, "accountId">>,
+  offline: boolean,
+): boolean {
+  if (!source.contentMissing || offline || !source.davAccountId || !source.davHref) return false;
+  return bookAccounts.some((account) => account.accountId === source.davAccountId);
+}
 
 export function confirmRecovery(preview: RecoveryPreview): RecoveryConfirmation {
   return {

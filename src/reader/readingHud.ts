@@ -198,7 +198,7 @@ export function createContinuousReadingTimer(): ContinuousReadingTimer {
   };
 }
 
-export type ReaderReminderGroup = "sync" | "rest" | "milestone";
+export type ReaderReminderGroup = "sync" | "rest" | "milestone" | "cache";
 export type ReaderReminderTone = "info" | "success" | "warn";
 
 export interface ReaderReminderInput {

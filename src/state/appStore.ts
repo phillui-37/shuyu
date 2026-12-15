@@ -5,7 +5,9 @@ import {
   isTauri,
   onExternalReaderNavigated,
   onBookCacheProgress,
+  type BookCacheMutationResponse,
   type BookCacheProgress,
+  type BookCacheStatus,
   type CacheWebDavBookInput,
   type CacheWebDavBookResponse,
   type ConflictChoice,
@@ -46,7 +48,13 @@ import {
 } from "../stage5-lifecycle";
 import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
-import { applyBookCacheProgress, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
+import {
+  applyBookCacheProgress,
+  canAutoRedownloadMissingSource,
+  formatOversizedCacheWarning,
+  OFFLINE_BOOK_NOTICE,
+  parseIpcErrorCode,
+} from "../stage3-helpers";
 import { DEV_CHECKS_ENABLED } from "../devChecks";
 import {
   createReminderQueue,
@@ -110,6 +118,7 @@ export interface AppStoreState {
   bookAccounts: DavAccountPublic[];
   syncAccounts: DavAccountPublic[];
   cacheProgress: BookCacheProgress | null;
+  bookCacheStatus: BookCacheStatus | null;
   syncBackend: SyncNowInput["backend"];
   syncAccountId: string;
   syncDirectory: string;
@@ -146,6 +155,10 @@ export interface AppStoreActions {
   browseForSource: (sourceId: string | null) => void;
   reloadDavAccounts: () => Promise<void>;
   cacheBook: (input: Omit<CacheWebDavBookInput, "requestId">) => Promise<CacheWebDavBookResponse>;
+  refreshBookCacheStatus: () => Promise<BookCacheStatus>;
+  setBookCacheLimit: (maxBytes: number | null) => Promise<BookCacheMutationResponse>;
+  clearBookCacheEntry: (accountId: string, href: string) => Promise<BookCacheMutationResponse>;
+  clearAllBookCache: () => Promise<BookCacheMutationResponse>;
   inspectCachedBook: (response: CacheWebDavBookResponse) => void;
   openBoundBook: (sourceId: string, response: CacheWebDavBookResponse) => Promise<void>;
   syncTargetId: () => string;
@@ -242,6 +255,7 @@ export function createAppStore(): AppStoreValue {
     bookAccounts: [],
     syncAccounts: [],
     cacheProgress: null,
+    bookCacheStatus: null,
     syncBackend: globalThis.localStorage?.getItem("shuyu-sync-backend") === "directory" ? "directory" : "webdav",
     syncAccountId: globalThis.localStorage?.getItem("shuyu-sync-account") ?? "",
     syncDirectory: globalThis.localStorage?.getItem("shuyu-sync-directory") ?? "",
@@ -690,6 +704,7 @@ export function createAppStore(): AppStoreValue {
         const result = await ipc.cacheWebdavBook({ ...input, requestId });
         const entry = result.cached.entry;
         setState((draft) => {
+          if (result.cachePrune?.status) draft.bookCacheStatus = result.cachePrune.status;
           if (draft.cacheProgress?.requestId !== requestId) return;
           draft.cacheProgress.receivedBytes = entry.size;
           draft.cacheProgress.totalBytes = entry.size;
@@ -704,6 +719,44 @@ export function createAppStore(): AppStoreValue {
       } finally {
         downloadActive = false;
       }
+    },
+
+    async refreshBookCacheStatus() {
+      const status = await ipc.getBookCacheStatus();
+      setState((draft) => {
+        draft.bookCacheStatus = status;
+      });
+      return status;
+    },
+
+    async setBookCacheLimit(maxBytes) {
+      const activeSourceId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const result = await ipc.setBookCacheLimit(maxBytes, activeSourceId);
+      setState((draft) => {
+        draft.bookCacheStatus = result.report.status;
+        draft.boot.works = result.works;
+      });
+      return result;
+    },
+
+    async clearBookCacheEntry(accountId, href) {
+      const activeSourceId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const result = await ipc.clearBookCacheEntry(accountId, href, activeSourceId);
+      setState((draft) => {
+        draft.bookCacheStatus = result.report.status;
+        draft.boot.works = result.works;
+      });
+      return result;
+    },
+
+    async clearAllBookCache() {
+      const activeSourceId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const result = await ipc.clearAllBookCache(activeSourceId);
+      setState((draft) => {
+        draft.bookCacheStatus = result.report.status;
+        draft.boot.works = result.works;
+      });
+      return result;
     },
 
     inspectCachedBook(response) {
@@ -991,24 +1044,41 @@ export function createAppStore(): AppStoreValue {
         targetSource = savedSource(source.sourceId) ?? source;
       }
       if (targetSource.contentMissing) {
-        const boundAccount = targetSource.metadataPlaceholder && targetSource.davAccountId && targetSource.davHref
-          ? state.bookAccounts.find((item) => item.accountId === targetSource.davAccountId)
-          : undefined;
+        const canRedownload = canAutoRedownloadMissingSource(
+          targetSource,
+          state.bookAccounts,
+          Boolean(state.syncState?.offline),
+        );
         let initialPreview: (RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> }) | undefined;
-        if (boundAccount && targetSource.davHref && !downloadActive) {
+        if (canRedownload && targetSource.davAccountId && targetSource.davHref && !downloadActive) {
           const requestInput: Omit<CacheWebDavBookInput, "requestId"> = {
-            accountId: boundAccount.accountId,
+            accountId: targetSource.davAccountId,
             href: targetSource.davHref,
             sourceId: targetSource.sourceId,
-            forceRefresh: true,
+            forceRefresh: Boolean(targetSource.metadataPlaceholder),
           };
           try {
             const response = await actions.cacheBook(requestInput);
             if (response.works) actions.updateWorks(response.works);
             if (openReq !== localOpenRequest) return;
             if (!response.confirmationRequired) {
-              if (response.cached.entry.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+              const oversizeWarn = response.cachePrune?.exceedsLimit && response.cachePrune.status.maxBytes != null
+                ? formatOversizedCacheWarning(
+                    response.cached.entry.size,
+                    response.cachePrune.status.maxBytes,
+                    response.cachePrune.removedBlobs,
+                  )
+                : null;
+              if (oversizeWarn) actions.setNotice(oversizeWarn);
+              else if (response.cached.entry.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
               await actions.openBoundBook(targetSource.sourceId, response);
+              if (oversizeWarn) {
+                pushReaderReminderInternal({
+                  group: "cache",
+                  text: "此書檔超過快取上限，已暫時保留",
+                  tone: "warn",
+                });
+              }
               return;
             }
             initialPreview = {
