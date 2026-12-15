@@ -1469,3 +1469,221 @@ fn cover_protocol_validator_and_prefix_serving_enforce_strict_filenames_and_lega
     assert_eq!(legacy.cover_url, None);
     assert!(legacy.cover_data_url.as_deref().is_some_and(|v| v.starts_with("data:image/png;base64,")));
 }
+
+#[test]
+fn book_cache_max_bytes_setting_round_trip() {
+    let store = ReaderStore::open(Path::new(":memory:"), None).unwrap();
+    assert_eq!(store.book_cache_max_bytes().unwrap(), None);
+    assert_eq!(store.set_book_cache_max_bytes(Some(0)).unwrap(), None);
+    assert_eq!(store.book_cache_max_bytes().unwrap(), None);
+
+    let cap = 512 * 1024 * 1024u64;
+    assert_eq!(store.set_book_cache_max_bytes(Some(cap)).unwrap(), Some(cap));
+    assert_eq!(store.book_cache_max_bytes().unwrap(), Some(cap));
+
+    assert_eq!(store.set_book_cache_max_bytes(None).unwrap(), None);
+    assert_eq!(store.book_cache_max_bytes().unwrap(), None);
+}
+
+#[test]
+fn book_cache_lru_eviction_and_oversized_pinned_warning() {
+    let tmp = tempdir().unwrap();
+    let server = DavServer::new();
+    let a_bytes = vec![b'a'; 120];
+    let b_bytes = vec![b'b'; 120];
+    let c_bytes = vec![b'c'; 120];
+    let d_bytes = vec![b'd'; 320];
+    server.state.lock().unwrap().files.extend([
+        ("/dav/books/a.txt".into(), a_bytes.clone()),
+        ("/dav/books/b.txt".into(), b_bytes.clone()),
+        ("/dav/books/c.txt".into(), c_bytes.clone()),
+        ("/dav/books/d.txt".into(), d_bytes.clone()),
+    ]);
+    let client = client(&server);
+    let store = ReaderStore::open(Path::new(":memory:"), None).unwrap();
+    let cache = BookCache::new(tmp.path()).unwrap();
+
+    let a = cache.ensure_cached(&store, &client, "acct", "a.txt", None, None, Some(120), false, |_, _| {}).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    let b = cache.ensure_cached(&store, &client, "acct", "b.txt", None, None, Some(120), false, |_, _| {}).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    let c = cache.ensure_cached(&store, &client, "acct", "c.txt", None, None, Some(120), false, |_, _| {}).unwrap();
+    assert!(a.entry.last_accessed_at.is_some());
+
+    // Touch A via file path (simulating opening book A in local reader), making B the oldest.
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    assert!(cache.touch_accessed_by_path(&store, &a.entry.path).unwrap());
+
+    let before = cache.status(&store).unwrap();
+    assert_eq!(before.blob_count, 3);
+    assert_eq!(before.entry_count, 3);
+    assert_eq!(before.total_bytes, 360);
+
+    // Cap at 250 bytes -> B must be evicted while A and C stay.
+    store.set_book_cache_max_bytes(Some(250)).unwrap();
+    let report = cache.enforce_capacity(&store, &[]).unwrap();
+    assert_eq!(report.removed_blobs, 1);
+    assert_eq!(report.removed_entries, 1);
+    assert_eq!(report.freed_bytes, 120);
+    assert!(!report.exceeds_limit);
+    assert_eq!(report.status.total_bytes, 240);
+    assert_eq!(report.status.blob_count, 2);
+    assert!(cache.resolve_cached_path(&store, "acct", "b.txt").unwrap().is_none());
+    assert!(!b.entry.path.exists());
+    assert!(cache.resolve_cached_path(&store, "acct", "a.txt").unwrap().is_some());
+    assert!(cache.resolve_cached_path(&store, "acct", "c.txt").unwrap().is_some());
+
+    // Download oversized D (320 bytes > 250 cap) and pin D: A and C are evicted, D stays readable with exceeds_limit = true.
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    let d = cache.ensure_cached(&store, &client, "acct", "d.txt", None, None, Some(320), false, |_, _| {}).unwrap();
+    let oversized = cache.enforce_capacity(&store, &[d.entry.path.clone()]).unwrap();
+    assert_eq!(oversized.removed_blobs, 2);
+    assert_eq!(oversized.freed_bytes, 240);
+    assert!(oversized.exceeds_limit);
+    assert_eq!(oversized.status.blob_count, 1);
+    assert_eq!(oversized.status.total_bytes, 320);
+    assert!(d.entry.path.is_file());
+    assert!(cache.resolve_cached_path(&store, "acct", "d.txt").unwrap().is_some());
+    assert!(!a.entry.path.exists());
+    assert!(!c.entry.path.exists());
+}
+
+#[test]
+fn book_cache_shared_blob_refcount_and_sync_isolation() {
+    let tmp = tempdir().unwrap();
+    let server = DavServer::new();
+    let shared_bytes = b"Identical shared ebook content across two remote paths.".to_vec();
+    server.state.lock().unwrap().files.extend([
+        ("/dav/books/a.txt".into(), shared_bytes.clone()),
+        ("/dav/books/copy.txt".into(), shared_bytes.clone()),
+    ]);
+    let client = client(&server);
+    let db_path = tmp.path().join("shared.db");
+    let mut store = ReaderStore::open(&db_path, None).unwrap();
+    let cache = BookCache::new(tmp.path()).unwrap();
+
+    let first = cache.ensure_cached(&store, &client, "acct-1", "a.txt", None, None, Some(shared_bytes.len() as u64), false, |_, _| {}).unwrap();
+    let second = cache.ensure_cached(&store, &client, "acct-2", "copy.txt", None, None, Some(shared_bytes.len() as u64), false, |_, _| {}).unwrap();
+    assert_eq!(first.entry.path, second.entry.path);
+
+    // Link a shelf source to the cached blob and record its initial updated_at in SQLite.
+    let works = store.upsert_source_with_dav_binding(
+        reader_core::UpsertSourceInput {
+            source_id: Some("src-shared".into()),
+            target_work_id: None,
+            relation: None,
+            provider_id: "local-txt".into(),
+            identity_key: format!("local-txt:sha256:{}", &first.entry.sha256[..24]),
+            title: "Shared Book".into(),
+            author: "Tester".into(),
+            url: first.entry.path.to_string_lossy().into_owned(),
+            language: None,
+            series_name: None,
+            volume_number: None,
+            cover_data_url: None,
+            file_hash: Some(first.entry.sha256.clone()),
+            file_size: Some(first.entry.size),
+            edition_label: None,
+            detected_direction: None,
+            direction_pref: None,
+            page_turn_direction: None,
+            position: Some(reader_core::SourcePosition {
+                chapter_id: Some("0".into()),
+                chapter_title: Some("Ch 1".into()),
+                paragraph_index: Some(4),
+                page_number: None,
+                char_offset: Some(10),
+                epub_cfi: None,
+                page_ratio: None,
+                kindle_location: None,
+                first_line_snippet: Some("Identical".into()),
+                url: None,
+                content_hash: Some(first.entry.sha256.clone()),
+                precision: reader_core::PositionPrecision::FirstLine,
+                direction: reader_core::ReadingDirection::VerticalRl,
+                spread_mode: reader_core::SpreadMode::Single,
+                updated_at: "2026-12-15T10:00:00.000Z".into(),
+            }),
+        },
+        Some(("acct-1", "a.txt")),
+    ).unwrap();
+    let src_before = &works[0].editions[0].sources[0];
+    assert!(!src_before.content_missing);
+    let read_updated_at = || -> String {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.query_row("SELECT updated_at FROM sources WHERE source_id='src-shared'", [], |row| row.get(0)).unwrap()
+    };
+    let updated_at_before = read_updated_at();
+
+    let status = cache.status(&store).unwrap();
+    assert_eq!(status.blob_count, 1);
+    assert_eq!(status.entry_count, 2);
+    assert_eq!(status.total_bytes, shared_bytes.len() as u64);
+
+    // Clear first entry: blob stays on disk because second entry still references it.
+    let rep1 = cache.clear_entry(&store, "acct-1", "a.txt", &[]).unwrap();
+    assert_eq!(rep1.removed_entries, 1);
+    assert_eq!(rep1.removed_blobs, 0);
+    assert_eq!(rep1.freed_bytes, 0);
+    assert!(rep1.affected_source_ids.is_empty());
+    assert!(first.entry.path.is_file());
+    assert!(!store.get_source("src-shared").unwrap().unwrap().content_missing);
+
+    // Clear second entry: blob is deleted and linked source becomes content_missing without touching updated_at/binding/position.
+    let rep2 = cache.clear_entry(&store, "acct-2", "copy.txt", &[]).unwrap();
+    assert_eq!(rep2.removed_entries, 1);
+    assert_eq!(rep2.removed_blobs, 1);
+    assert_eq!(rep2.freed_bytes, shared_bytes.len() as u64);
+    assert_eq!(rep2.affected_source_ids, vec!["src-shared".to_string()]);
+    assert!(!first.entry.path.exists());
+
+    let src_after = store.get_source("src-shared").unwrap().unwrap();
+    assert!(src_after.content_missing);
+    assert_eq!(read_updated_at(), updated_at_before);
+    assert_eq!(src_after.dav_account_id.as_deref(), Some("acct-1"));
+    assert_eq!(src_after.dav_href.as_deref(), Some("a.txt"));
+    assert_eq!(src_after.file_hash.as_deref(), Some(first.entry.sha256.as_str()));
+    assert_eq!(src_after.position.as_ref().and_then(|p| p.paragraph_index), Some(4));
+}
+
+#[test]
+fn book_cache_clear_all_respects_protected_path_and_preserves_imported_books() {
+    let tmp = tempdir().unwrap();
+    let imported_dir = tmp.path().join("imported-books");
+    fs::create_dir_all(&imported_dir).unwrap();
+    let imported_file = imported_dir.join("local-only.txt");
+    fs::write(&imported_file, b"local import must stay").unwrap();
+
+    let server = DavServer::new();
+    server.state.lock().unwrap().files.extend([
+        ("/dav/books/one.txt".into(), b"first cached book".to_vec()),
+        ("/dav/books/two.txt".into(), b"second cached book!".to_vec()),
+    ]);
+    let client = client(&server);
+    let store = ReaderStore::open(Path::new(":memory:"), None).unwrap();
+    let cache = BookCache::new(tmp.path()).unwrap();
+
+    let one = cache.ensure_cached(&store, &client, "acct", "one.txt", None, None, Some(17), false, |_, _| {}).unwrap();
+    let two = cache.ensure_cached(&store, &client, "acct", "two.txt", None, None, Some(19), false, |_, _| {}).unwrap();
+
+    // Clearing the protected entry directly must fail with PreconditionFailed.
+    let protected_err = cache.clear_entry(&store, "acct", "one.txt", &[one.entry.path.clone()]);
+    assert!(matches!(protected_err, Err(CoreError::PreconditionFailed)));
+
+    // Clear all while protecting `one` keeps `one`, removes `two`, and preserves `imported-books/`.
+    let rep = cache.clear_all(&store, &[one.entry.path.clone()]).unwrap();
+    assert_eq!(rep.removed_entries, 1);
+    assert_eq!(rep.removed_blobs, 1);
+    assert_eq!(rep.freed_bytes, 19);
+    assert!(one.entry.path.is_file());
+    assert!(!two.entry.path.exists());
+    assert!(imported_file.is_file());
+
+    // Delete `one` externally and clear_all again -> tolerates NotFound cleanly.
+    fs::remove_file(&one.entry.path).unwrap();
+    let rep2 = cache.clear_all(&store, &[]).unwrap();
+    assert_eq!(rep2.removed_entries, 1);
+    assert_eq!(rep2.status.blob_count, 0);
+    assert_eq!(rep2.status.total_bytes, 0);
+    assert!(imported_file.is_file());
+}

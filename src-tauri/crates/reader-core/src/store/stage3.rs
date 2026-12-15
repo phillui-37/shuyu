@@ -141,6 +141,11 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
     let had_purpose = table_has_column(&tx, "dav_accounts", "purpose")?;
     ensure_column(&tx, "dav_accounts", "purpose", "TEXT NOT NULL DEFAULT 'books'")?;
     ensure_column(&tx, "book_cache", "generation", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_column(&tx, "book_cache", "last_accessed_at", "TEXT")?;
+    tx.execute(
+        "UPDATE book_cache SET last_accessed_at = COALESCE(last_verified_at, cached_at) WHERE last_accessed_at IS NULL",
+        [],
+    )?;
     ensure_column(&tx, "dav_accounts", "collection_generation", "INTEGER NOT NULL DEFAULT 1")?;
     ensure_column(&tx, "sync_attempts", "operation_id", "TEXT")?;
     ensure_column(&tx, "sync_attempts", "device_id", "TEXT")?;
@@ -222,6 +227,27 @@ impl ReaderStore {
 
     pub fn set_last_sync_backup_path(&self, path: &str) -> Result<(), CoreError> {
         self.set_app_setting("sync_last_v1_backup", path)
+    }
+
+    pub fn book_cache_max_bytes(&self) -> Result<Option<u64>, CoreError> {
+        let Some(raw) = self.get_app_setting("book_cache_max_bytes")? else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        match trimmed.parse::<u64>() {
+            Ok(0) | Err(_) => Ok(None),
+            Ok(limit) => Ok(Some(limit)),
+        }
+    }
+
+    pub fn set_book_cache_max_bytes(&self, max_bytes: Option<u64>) -> Result<Option<u64>, CoreError> {
+        let normalized = max_bytes.filter(|&bytes| bytes > 0);
+        let stored = normalized.map(|bytes| bytes.to_string()).unwrap_or_default();
+        self.set_app_setting("book_cache_max_bytes", &stored)?;
+        Ok(normalized)
     }
 
     /// A blank secret retains the stored value only for the same origin and username.
