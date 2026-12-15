@@ -67,7 +67,6 @@ const state: BootstrapState = {
   settings: {
     fontSize: 19,
     fontFamily: "serif",
-    pageTurnDirection: "auto",
     hudEnabled: true,
     hudMetrics: ["clock", "continuousTime"],
     remindersEnabled: true,
@@ -222,7 +221,7 @@ const stage3 = createMockStage3(() => state.works, async (path) => {
   const response = await mockInvoke("inspect_local_file", { path }) as LocalInspectionResponse;
   response.candidates = await mockInvoke("match_local_candidates", response.inspection) as CandidateMatch[];
   return response;
-});
+}, () => state.settings, (next) => { state.settings = clone(next); });
 export const mockListenBookCacheProgress = stage3.listen;
 export const mockSetRemotePosition = stage3.setRemotePosition;
 
@@ -278,6 +277,7 @@ function upsert(input: UpsertSourceInput): WorkSummary[] {
       editionLabel: input.editionLabel ?? null,
       detectedDirection: input.detectedDirection ?? null,
       directionPref: input.directionPref ?? "vertical-rl",
+      pageTurnDirection: input.pageTurnDirection ?? "auto",
       position: input.position ?? null,
     };
   } else {
@@ -293,6 +293,7 @@ function upsert(input: UpsertSourceInput): WorkSummary[] {
       editionLabel: input.editionLabel ?? src.editionLabel,
       detectedDirection: input.detectedDirection ?? src.detectedDirection,
       directionPref: input.directionPref ?? src.directionPref,
+      pageTurnDirection: input.pageTurnDirection ?? src.pageTurnDirection ?? "auto",
       position: input.position ?? src.position,
     });
   }
@@ -549,7 +550,9 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "cache_webdav_book": return stage3.cacheBook(args);
     case "get_sync_state": return stage3.summary(args.targetId);
     case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
+    case "set_sync_schema_version": return stage3.setSchemaVersion(args.schemaVersion, args.targetId ?? undefined);
     case "sync_now": return stage3.sync(args);
+    case "upgrade_sync_schema_v2": return stage3.upgradeSchemaV2(args);
     case "sync_manual_checks": {
       const outcome = stage3.syncManualChecks(args, state.stage1Checks, state.spreadAcceptances);
       state.stage1Checks = clone(outcome.stage1Checks);
@@ -893,6 +896,7 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       if (!src) throw new Error("找不到來源");
       src.position = clone(args.position);
       if (args.directionPref) src.directionPref = args.directionPref as ReadingDirection;
+      if (args.pageTurnDirection) src.pageTurnDirection = args.pageTurnDirection;
       const w = findWork(src.workId);
       if (w) {
         if (w.status === "unread") w.status = "reading";

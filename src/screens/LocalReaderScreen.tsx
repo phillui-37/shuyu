@@ -293,6 +293,7 @@ export function LocalReaderScreen() {
       resize: () => instance.resize(),
       getInteractionEpoch: () => instance.getInteractionEpoch(),
       applySyncedSource: (updated) => instance.applySyncedSource(updated),
+      applySyncedSettings: (settings) => instance.applySyncedSettings(settings),
       onAppPaused: () => {
         continuousTimer.reset();
         speedTracker.resetTurnAnchor();
@@ -745,6 +746,7 @@ export function LocalReaderScreen() {
                     目前排版：<code>{snap().effectiveDirection}</code> · 翻頁：
                     <code>{snap().effectivePageTurnDirection.toUpperCase()}</code>
                     {snap().effectivePageTurnDirection === "rtl" ? "（下一頁在左 ‹）" : "（下一頁在右 ›）"}
+                    {" · "}排版與翻頁方向皆跟隨此書儲存並同步。
                   </small>
                 </section>
 
@@ -807,7 +809,7 @@ export function LocalReaderScreen() {
                       </button>
                     </div>
                     <small class="meta">
-                      字級與字型為全域設定，會套用至所有書籍並於重啟後保留。
+                      字級與字型為全域設定，會套用至所有書籍並同步至遠端（以最後修改時間為準）。
                     </small>
                   </Show>
                 </section>

@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
-use super::{MergePlan, SyncAlias, SyncConflictRecord, SyncSnapshot};
+use super::{
+    MergePlan, SyncAlias, SyncConflictRecord, SyncReaderSettings, SyncSnapshot,
+    SYNC_SCHEMA_VERSION_V1,
+};
 
 pub fn merge_snapshots(base: Option<&SyncSnapshot>, local: &SyncSnapshot, remote: &SyncSnapshot) -> MergePlan {
     merge_with_conflicts(base, local, remote, &[])
@@ -23,10 +26,20 @@ pub(super) fn merge_with_conflicts(
     remap(&mut local, &aliases);
     remap(&mut remote, &aliases);
     let mut plan = MergePlan { snapshot: SyncSnapshot::default(), conflicts: Vec::new(), aliases };
+    plan.snapshot.schema_version = local.schema_version.max(remote.schema_version);
     for (device, seq) in base.device_seqs.iter().chain(&local.device_seqs).chain(&remote.device_seqs) {
         let entry = plan.snapshot.device_seqs.entry(device.clone()).or_default();
         *entry = (*entry).max(*seq);
     }
+    plan.snapshot.reader_settings = if plan.snapshot.schema_version == SYNC_SCHEMA_VERSION_V1 {
+        None
+    } else {
+        merge_reader_settings(
+            base.reader_settings.as_ref(),
+            local.reader_settings.as_ref(),
+            remote.reader_settings.as_ref(),
+        )
+    };
     let mut first_sync_fields = BTreeMap::<_, BTreeSet<_>>::new();
     for conflict in unresolved.iter().filter(|conflict| conflict.base.is_none()) {
         first_sync_fields.entry((conflict.entity_kind.as_str(), conflict.entity_key.as_str()))
@@ -133,6 +146,39 @@ pub(super) fn source_binding(snapshot: &SyncSnapshot, id: &str) -> Value {
         "source": source, "position": snapshot.positions.get(id),
         "edition": edition, "work": work,
     })
+}
+
+fn merge_reader_settings(
+    base: Option<&SyncReaderSettings>,
+    local: Option<&SyncReaderSettings>,
+    remote: Option<&SyncReaderSettings>,
+) -> Option<SyncReaderSettings> {
+    if local == remote {
+        return local.cloned();
+    }
+    if local == base {
+        return remote.cloned();
+    }
+    if remote == base {
+        return local.cloned();
+    }
+    match (local, remote) {
+        (Some(l), Some(r)) => {
+            if r.updated_at > l.updated_at {
+                Some(r.clone())
+            } else if l.updated_at > r.updated_at {
+                Some(l.clone())
+            } else {
+                // Deterministic tie-break when timestamps match to the millisecond.
+                let lj = serde_json::to_string(l).unwrap_or_default();
+                let rj = serde_json::to_string(r).unwrap_or_default();
+                if rj >= lj { Some(r.clone()) } else { Some(l.clone()) }
+            }
+        }
+        (Some(l), None) => Some(l.clone()),
+        (None, Some(r)) => Some(r.clone()),
+        (None, None) => None,
+    }
 }
 
 fn replace<T: Clone>(map: &mut BTreeMap<String, T>, id: &str, value: Option<&T>) {

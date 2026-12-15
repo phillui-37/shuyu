@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Serialize};
@@ -9,7 +9,8 @@ use super::merge::{merge_with_conflicts, remap, source_binding};
 use super::projection::{apply, capture};
 use super::{
     digest, merge_snapshots, ConflictChoice, ExpectedRevision, ProgressSyncAdapter, SyncAlias,
-    SyncConflictRecord, SyncOutcome, SyncSnapshot, SyncStateSummary, VersionedSnapshot,
+    SyncConflictRecord, SyncOutcome, SyncSnapshot, SyncStateSummary, UpgradeMigrationOutcome,
+    VersionedSnapshot, SYNC_SCHEMA_VERSION_V1, SYNC_SCHEMA_VERSION_V2,
 };
 use crate::file_lock::try_lock_exclusive;
 use crate::store::now_utc_iso;
@@ -305,7 +306,19 @@ pub fn sync_with_adapter(
         tx.commit()?;
 
         let remote = adapter.read()?;
-        let empty = SyncSnapshot::default();
+        let mut captured = captured;
+        if let Some(remote_val) = &remote {
+            if remote_val.snapshot.schema_version >= SYNC_SCHEMA_VERSION_V2
+                && captured.schema_version < SYNC_SCHEMA_VERSION_V2
+            {
+                store.set_sync_schema_version(SYNC_SCHEMA_VERSION_V2)?;
+                captured = capture(store)?;
+            }
+        }
+        let empty = SyncSnapshot {
+            schema_version: captured.schema_version,
+            ..SyncSnapshot::default()
+        };
         // A missing sync file has no entity-level deletion information.
         let previous_snapshot = base.as_ref().map(|(_, snapshot, _)| snapshot);
         let remote_snapshot = remote.as_ref().map_or(previous_snapshot.unwrap_or(&empty), |value| &value.snapshot);
@@ -321,6 +334,14 @@ pub fn sync_with_adapter(
         let mut mappings = known;
         mappings.append(&mut plan.aliases);
         let revision = remote.as_ref().map(|value| value.revision.clone());
+
+        if let Some(remote_val) = &remote {
+            if remote_val.snapshot.schema_version == SYNC_SCHEMA_VERSION_V1
+                && plan.snapshot.schema_version >= SYNC_SCHEMA_VERSION_V2
+            {
+                let _ = write_v1_backup(store, &remote_val.snapshot);
+            }
+        }
 
         if !plan.conflicts.is_empty() {
             let observed_revision = revision.as_deref().or_else(|| base.as_ref().map(|(revision, _, _)| revision.as_str()))
@@ -386,23 +407,109 @@ pub fn sync_with_adapter(
     Err(CoreError::PreconditionFailed)
 }
 
+fn write_v1_backup(store: &ReaderStore, snapshot: &SyncSnapshot) -> Result<Option<(String, String)>, CoreError> {
+    let Some(data_dir) = store.data_dir() else {
+        return Ok(None);
+    };
+    let bytes = snapshot.canonical_bytes()?;
+    let sha256 = digest(&bytes);
+    let suffix = format!("-{}.json", &sha256[..12]);
+    if let Some(existing) = store.last_sync_backup_path()? {
+        if existing.ends_with(&suffix) && std::path::Path::new(&existing).exists() {
+            return Ok(Some((existing, sha256)));
+        }
+    }
+    let backups_dir = data_dir.join("sync-backups");
+    fs::create_dir_all(&backups_dir)?;
+    let ts = now_utc_iso().replace([':', '.'], "-");
+    let file_name = format!("progress-v1-{ts}{suffix}");
+    let path = backups_dir.join(file_name);
+    fs::write(&path, &bytes)?;
+    let path_str = path.to_string_lossy().into_owned();
+    let _ = store.set_last_sync_backup_path(&path_str);
+    Ok(Some((path_str, sha256)))
+}
+
+pub fn upgrade_sync_schema_v2(
+    store: &ReaderStore,
+    adapter: &dyn ProgressSyncAdapter,
+    device_id: &str,
+) -> Result<UpgradeMigrationOutcome, CoreError> {
+    if store.sync_offline()? {
+        return Err(CoreError::Offline);
+    }
+    let prior_remote = adapter.read()?;
+    let prior_baseline = baseline(store, adapter.target_id())?;
+    let migrated_from_version = prior_remote
+        .as_ref()
+        .map(|v| v.snapshot.schema_version)
+        .or_else(|| prior_baseline.as_ref().map(|(_, s, _)| s.schema_version));
+    let mut backup_path = None;
+    let mut backup_sha256 = None;
+    if let Some(v1_snap) = prior_remote
+        .as_ref()
+        .map(|v| &v.snapshot)
+        .filter(|s| s.schema_version == SYNC_SCHEMA_VERSION_V1)
+        .or_else(|| {
+            prior_baseline
+                .as_ref()
+                .map(|(_, s, _)| s)
+                .filter(|s| s.schema_version == SYNC_SCHEMA_VERSION_V1)
+        })
+    {
+        if let Some((path, sha)) = write_v1_backup(store, v1_snap)? {
+            backup_path = Some(path);
+            backup_sha256 = Some(sha);
+        }
+    }
+    store.set_sync_schema_version(SYNC_SCHEMA_VERSION_V2)?;
+    let outcome = sync_with_adapter(store, adapter, device_id)?;
+    Ok(UpgradeMigrationOutcome {
+        outcome,
+        backup_path,
+        backup_sha256,
+        migrated_from_version,
+        schema_version: store.sync_schema_version()?,
+    })
+}
+
 pub fn get_sync_state(store: &ReaderStore, target_id: &str) -> Result<SyncStateSummary, CoreError> {
     let tx = store.conn.unchecked_transaction()?;
+    let schema_version = store.sync_schema_version()?;
     let current = capture(store)?;
     let base = baseline(store, target_id)?;
-    let empty = SyncSnapshot::default();
+    let baseline_schema_version = base.as_ref().map(|(_, snapshot, _)| snapshot.schema_version);
+    let empty = SyncSnapshot {
+        schema_version,
+        ..SyncSnapshot::default()
+    };
     let previous = base.as_ref().map_or(&empty, |(_, snapshot, _)| snapshot);
     let changed_in = |kind: &str| (current.tombstones.get(kind), previous.tombstones.get(kind));
+    let settings_changed = usize::from(
+        schema_version >= SYNC_SCHEMA_VERSION_V2 && current.reader_settings != previous.reader_settings,
+    );
+    let version_upgrade_pending = usize::from(
+        schema_version >= SYNC_SCHEMA_VERSION_V2 && baseline_schema_version == Some(SYNC_SCHEMA_VERSION_V1),
+    );
     let pending_changes_count = changed(&current.works, &previous.works, changed_in("work"))
         + changed(&current.editions, &previous.editions, changed_in("edition"))
         + changed(&current.sources, &previous.sources, changed_in("source"))
-        + changed(&current.positions, &previous.positions, changed_in("position"));
+        + changed(&current.positions, &previous.positions, changed_in("position"))
+        + settings_changed
+        + version_upgrade_pending;
+    let needs_v2_migration = schema_version < SYNC_SCHEMA_VERSION_V2
+        || baseline_schema_version == Some(SYNC_SCHEMA_VERSION_V1);
+    let last_backup_path = store.last_sync_backup_path()?;
     let summary = SyncStateSummary {
         pending_changes_count,
         offline: store.sync_offline()?,
         last_synced_at: base.as_ref().map(|(_, _, timestamp)| timestamp.clone()),
         last_revision: base.map(|(revision, _, _)| revision),
         conflicts: load_conflicts(store, target_id)?,
+        schema_version,
+        baseline_schema_version,
+        needs_v2_migration,
+        last_backup_path,
     };
     tx.commit()?;
     Ok(summary)

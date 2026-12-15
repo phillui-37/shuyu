@@ -114,6 +114,46 @@ pub enum PageTurnDirection {
     Ltr,
 }
 
+impl PageTurnDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rtl => "rtl",
+            Self::Ltr => "ltr",
+        }
+    }
+
+    pub fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn to_non_auto(self) -> Option<Self> {
+        (!self.is_auto()).then_some(self)
+    }
+}
+
+impl fmt::Display for PageTurnDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PageTurnDirection {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "rtl" => Ok(Self::Rtl),
+            "ltr" => Ok(Self::Ltr),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "PageTurnDirection",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReaderHudMetric {
@@ -143,8 +183,6 @@ fn default_rest_reminder_minutes() -> u32 {
 pub struct ReaderSettings {
     pub font_size: u32,
     pub font_family: ReaderFontFamily,
-    #[serde(default)]
-    pub page_turn_direction: PageTurnDirection,
     #[serde(default = "default_true")]
     pub hud_enabled: bool,
     #[serde(default = "default_hud_metrics")]
@@ -160,7 +198,6 @@ impl Default for ReaderSettings {
         Self {
             font_size: 19,
             font_family: ReaderFontFamily::Serif,
-            page_turn_direction: PageTurnDirection::Auto,
             hud_enabled: default_true(),
             hud_metrics: default_hud_metrics(),
             reminders_enabled: default_true(),
@@ -582,6 +619,8 @@ pub struct SourceRecord {
     #[serde(default)]
     pub detected_direction: Option<ReadingDirection>,
     pub direction_pref: ReadingDirection,
+    #[serde(default)]
+    pub page_turn_direction: PageTurnDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dav_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -727,6 +766,8 @@ pub struct UpsertSourceInput {
     pub detected_direction: Option<ReadingDirection>,
     #[serde(default)]
     pub direction_pref: Option<ReadingDirection>,
+    #[serde(default)]
+    pub page_turn_direction: Option<PageTurnDirection>,
     #[serde(default)]
     pub position: Option<SourcePosition>,
     #[serde(default)]

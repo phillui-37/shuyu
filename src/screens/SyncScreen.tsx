@@ -170,13 +170,30 @@ export function SyncScreen() {
     }
   }
 
-  async function run(operation: "sync" | "offline", offline?: boolean) {
+  async function run(operation: "sync" | "offline" | "schema-version" | "upgrade-v2", value?: boolean | number) {
     setBusy(true);
     setError("");
     setNotice("");
     try {
       if (operation === "offline") {
-        await actions.toggleSyncOffline(offline === true);
+        await actions.toggleSyncOffline(value === true);
+      } else if (operation === "schema-version") {
+        const version = value === 1 ? 1 : 2;
+        await actions.setSyncSchemaVersion(version);
+        setNotice(
+          version === 2
+            ? "已切換為同步格式 v2（含全域閱讀設定與逐書翻頁方向）。"
+            : "已切換為 v1 相容模式（僅同步書目與進度，相容舊版裝置）。",
+        );
+      } else if (operation === "upgrade-v2") {
+        const migration = await actions.upgradeSyncSchemaV2();
+        if (migration.outcome.conflicts.length) {
+          setNotice("已升級至 v2，但偵測到衝突，請於下方比較並解決。");
+        } else if (migration.backupPath) {
+          setNotice(`已備份 v1 快照並完成升級至 v2（備份：${migration.backupPath}）。`);
+        } else {
+          setNotice("已完成升級遷移至同步格式 v2。");
+        }
       } else {
         await actions.syncNow();
         setNotice(state.syncState?.conflicts.length ? "有變更需要比較與解決。" : "同步完成。");
@@ -255,6 +272,61 @@ export function SyncScreen() {
         <Show when={error()}><p class="alert" role="alert">{error()}</p></Show>
         <Show when={busy() || notice()}><p role="status">{busy() ? "正在處理同步…" : notice()}</p></Show>
       </section>
+
+      <Show when={state.syncState}>
+        {(summary) => (
+          <section class="panel" aria-label="同步格式與升級遷移">
+            <h2 class="serif">同步格式與升級遷移</h2>
+            <div class="stage3-fields">
+              <label>
+                同步格式版本
+                <select
+                  id="sel-sync-schema-version"
+                  value={String(summary().schemaVersion ?? 2)}
+                  disabled={busy() || configBusy()}
+                  onChange={(event) => void run("schema-version", Number(event.currentTarget.value))}
+                >
+                  <option value="2">v2（標準：進度 + 全域閱讀設定 LWW + 逐書翻頁方向）</option>
+                  <option value="1">v1（舊版相容：僅同步書目與進度，不寫入設定欄位）</option>
+                </select>
+              </label>
+            </div>
+            <p class="meta">
+              目前遠端基準版本：
+              <code>
+                {summary().baselineSchemaVersion ? `v${summary().baselineSchemaVersion}` : "尚未同步"}
+              </code>
+              {" · "}全域閱讀設定衝突採最後修改時間（LWW）自動合併。
+            </p>
+            <Show when={summary().needsV2Migration}>
+              <div class="row-actions">
+                <button
+                  type="button"
+                  class="btn primary"
+                  id="btn-upgrade-sync-v2"
+                  disabled={
+                    busy() ||
+                    configBusy() ||
+                    summary().offline ||
+                    (state.syncBackend === "webdav" && !activeSyncAccount()) ||
+                    (state.syncBackend === "directory" && directory().trim() !== state.syncDirectory)
+                  }
+                  onClick={() => void run("upgrade-v2")}
+                >
+                  備份 v1 並升級遷移至 v2
+                </button>
+              </div>
+            </Show>
+            <Show when={summary().lastBackupPath}>
+              {(backupPath) => (
+                <p class="meta">
+                  最近 v1 備份：<code>{backupPath()}</code>
+                </p>
+              )}
+            </Show>
+          </section>
+        )}
+      </Show>
 
       <Show when={state.syncBackend === "webdav"}>
         <section class="panel" aria-label="WebDAV 同步設定">

@@ -4,9 +4,9 @@ use crate::external_webview;
 use reader_core::{
     cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, EpubChapterPayload,
     EpubManifestPayload, ExportedSiteProfile, ProfileValidationResult,
-    LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
-    ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
-    UpdateCheckResult, UpsertSourceInput, WorkStatus, WorkSummary,
+    LocalBookOpenResult, LocalFormat, LocalInspectionResponse, PageTurnDirection, ProbeResult,
+    ReaderSettings, ReaderStore, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary,
+    SourcePosition, UpdateCheckResult, UpsertSourceInput, WorkStatus, WorkSummary,
 };
 #[cfg(dev_checks)]
 use reader_core::{
@@ -1077,11 +1077,12 @@ pub fn save_local_position(
     source_id: String,
     position: SourcePosition,
     direction_pref: Option<ReadingDirection>,
+    page_turn_direction: Option<PageTurnDirection>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<Vec<WorkSummary>, String> {
     let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
     store
-        .save_local_position(&source_id, position, direction_pref)
+        .save_local_position_with_prefs(&source_id, position, direction_pref, page_turn_direction)
         .map_err(|e| e.to_string())
 }
 
@@ -1355,6 +1356,7 @@ mod tests {
             edition_label: None,
             detected_direction: None,
             direction_pref: Some(ReadingDirection::VerticalRl),
+            page_turn_direction: None,
             position: None,
         }).unwrap();
         let known_src = works.iter().flat_map(|w| &w.editions).flat_map(|e| &e.sources)

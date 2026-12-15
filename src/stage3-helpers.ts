@@ -76,7 +76,7 @@ const FIELD_LABELS: Record<string, string> = {
   label: "版本", updatedAt: "更新時間", providerId: "來源", language: "語言", davHref: "WebDAV 路徑",
   editionLabel: "版本", binding: "來源連結", position: "閱讀位置",
   source: "來源", work: "作品", edition: "版本", identityKey: "書籍識別", fileHash: "檔案雜湊",
-  directionPref: "閱讀方向", detectedDirection: "檔案方向", deleted: "已刪除", entity: "書架資料",
+  directionPref: "閱讀方向", pageTurnDirection: "翻頁方向", detectedDirection: "檔案方向", deleted: "已刪除", entity: "書架資料",
 };
 const STATUS_LABELS: Record<string, string> = { unread: "未讀", reading: "閱讀中", read: "已讀" };
 

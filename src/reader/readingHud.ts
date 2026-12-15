@@ -28,7 +28,6 @@ export const HUD_METRIC_LABELS: Record<ReaderHudMetric, string> = {
 export interface NormalizedReaderSettings {
   fontSize: number;
   fontFamily: ReaderSettings["fontFamily"];
-  pageTurnDirection: NonNullable<ReaderSettings["pageTurnDirection"]>;
   hudEnabled: boolean;
   hudMetrics: ReaderHudMetric[];
   remindersEnabled: boolean;
@@ -52,7 +51,6 @@ export function normalizeReaderSettings(settings: ReaderSettings): NormalizedRea
   return {
     fontSize: Math.max(14, Math.min(28, settings.fontSize || 19)),
     fontFamily: settings.fontFamily === "sans" ? "sans" : "serif",
-    pageTurnDirection: settings.pageTurnDirection ?? "auto",
     hudEnabled: settings.hudEnabled ?? true,
     hudMetrics,
     remindersEnabled: settings.remindersEnabled ?? true,

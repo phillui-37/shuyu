@@ -2,12 +2,27 @@ use std::collections::BTreeSet;
 
 use rusqlite::{params, OptionalExtension, Transaction};
 
-use super::{SyncAlias, SyncEdition, SyncSnapshot, SyncSource, SyncWork};
-use crate::store::{now_utc_iso, upsert_position_tx};
+use super::{
+    SyncAlias, SyncEdition, SyncReaderSettings, SyncSnapshot, SyncSource, SyncWork,
+    SYNC_SCHEMA_VERSION_V1, SYNC_SCHEMA_VERSION_V2,
+};
+use crate::store::{now_utc_iso, save_reader_settings_with_timestamp_tx, upsert_position_tx};
+use crate::types::PageTurnDirection;
 use crate::{CoreError, ReaderStore};
 
 pub(super) fn capture(store: &ReaderStore) -> Result<SyncSnapshot, CoreError> {
-    let mut snapshot = SyncSnapshot::default();
+    let schema_version = store.sync_schema_version()?;
+    let mut snapshot = SyncSnapshot {
+        schema_version,
+        ..SyncSnapshot::default()
+    };
+    if schema_version >= SYNC_SCHEMA_VERSION_V2 {
+        if let Some((settings, updated_at)) = store.get_reader_settings_with_updated_at()? {
+            snapshot.reader_settings = Some(SyncReaderSettings::from_reader_settings(
+                settings, updated_at,
+            ));
+        }
+    }
     let mut works = store.conn.prepare(
         "SELECT work_id,title,author,status,series_name,volume_number,updated_at FROM works",
     )?;
@@ -40,6 +55,11 @@ pub(super) fn capture(store: &ReaderStore) -> Result<SyncSnapshot, CoreError> {
             author: source.author, language: source.language, file_hash: source.file_hash,
             file_size: source.file_size, edition_label: source.edition_label,
             detected_direction: source.detected_direction, direction_pref: source.direction_pref,
+            page_turn_direction: if schema_version >= SYNC_SCHEMA_VERSION_V2 {
+                source.page_turn_direction.to_non_auto()
+            } else {
+                None
+            },
             dav_href: source.dav_href, url: Some(source.url),
         });
         if let Some(position) = source.position {
@@ -118,7 +138,7 @@ pub(super) fn apply(
                 .map_or(id.as_str(), |alias| alias.alias_id.as_str())
         };
         let private = tx.query_row(
-            "SELECT url,dav_account_id,content_missing,identity_key,file_hash,metadata_placeholder FROM sources WHERE source_id=?1",
+            "SELECT url,dav_account_id,content_missing,identity_key,file_hash,metadata_placeholder,page_turn_direction FROM sources WHERE source_id=?1",
             [old_id],
             |row| Ok((
                 row.get::<_, String>(0)?,
@@ -127,6 +147,7 @@ pub(super) fn apply(
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, bool>(5)?,
+                row.get::<_, String>(6)?,
             )),
         ).optional()?;
         let local = source.provider_id.starts_with("local-");
@@ -140,6 +161,14 @@ pub(super) fn apply(
             .filter(|identity| super::portable_identity(identity) == source.identity_key)
             .unwrap_or(&source.identity_key);
         let account = private.as_ref().and_then(|record| record.1.as_deref());
+        let page_turn_direction = if after.schema_version == SYNC_SCHEMA_VERSION_V1 {
+            private
+                .as_ref()
+                .and_then(|record| record.6.parse::<PageTurnDirection>().ok())
+                .unwrap_or_default()
+        } else {
+            source.page_turn_direction.unwrap_or_default()
+        };
         let missing = local && private.as_ref().is_none_or(|record| {
             let different_file = record.4.as_deref().zip(source.file_hash.as_deref())
                 .is_some_and(|(local, synced)| !local.eq_ignore_ascii_case(synced));
@@ -151,18 +180,20 @@ pub(super) fn apply(
                 || (identity.is_empty() && source.dav_href.is_some()));
         tx.execute(
             "INSERT INTO sources(source_id,edition_id,work_id,provider_id,identity_key,title,author,url,language,
-              direction_pref,created_at,updated_at,file_hash,file_size,edition_label,detected_direction,
+              direction_pref,page_turn_direction,created_at,updated_at,file_hash,file_size,edition_label,detected_direction,
               dav_account_id,dav_href,content_missing,metadata_placeholder)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(source_id) DO UPDATE SET edition_id=excluded.edition_id,work_id=excluded.work_id,
                provider_id=excluded.provider_id,identity_key=excluded.identity_key,title=excluded.title,
                author=excluded.author,url=excluded.url,language=excluded.language,direction_pref=excluded.direction_pref,
+               page_turn_direction=excluded.page_turn_direction,
                file_hash=excluded.file_hash,file_size=excluded.file_size,edition_label=excluded.edition_label,
                detected_direction=excluded.detected_direction,dav_href=excluded.dav_href,
                dav_account_id=excluded.dav_account_id,content_missing=excluded.content_missing,
                metadata_placeholder=excluded.metadata_placeholder",
             params![id, source.edition_id, source.work_id, source.provider_id, identity, source.title,
-                source.author, url, source.language, source.direction_pref.as_str(), now, source.file_hash,
+                source.author, url, source.language, source.direction_pref.as_str(),
+                page_turn_direction.as_str(), now, source.file_hash,
                 source.file_size, source.edition_label, source.detected_direction.map(|d| d.as_str()),
                 account, source.dav_href, missing, placeholder],
         )?;
@@ -232,6 +263,15 @@ pub(super) fn apply(
     {
         for id in ids {
             tx.execute("DELETE FROM deleted_entities WHERE entity_kind=?1 AND entity_id=?2", params![kind,id])?;
+        }
+    }
+    if after.schema_version >= SYNC_SCHEMA_VERSION_V2 && after.reader_settings != before.reader_settings {
+        if let Some(settings) = &after.reader_settings {
+            save_reader_settings_with_timestamp_tx(
+                tx,
+                settings.to_reader_settings(),
+                &settings.updated_at,
+            )?;
         }
     }
     Ok(deleted_covers)

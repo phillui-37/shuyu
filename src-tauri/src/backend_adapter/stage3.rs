@@ -2,7 +2,7 @@ use super::{find_candidates, recover_source, BackendAdapter, RecoveryConfirmatio
 use reader_core::cache::CacheResult;
 use reader_core::sync::{
     self, ConflictChoice, DirectorySyncAdapter, DirectoryThumbnailSyncAdapter, SyncOutcome,
-    SyncStateSummary, WebDavSyncAdapter, WebDavThumbnailSyncAdapter,
+    SyncStateSummary, UpgradeMigrationOutcome, WebDavSyncAdapter, WebDavThumbnailSyncAdapter,
 };
 #[cfg(dev_checks)]
 use reader_core::sync::{
@@ -11,7 +11,7 @@ use reader_core::sync::{
 use reader_core::webdav::WebDavClient;
 use reader_core::{
     local, CoreError, DavAccountInput, DavAccountPublic, DavAccountPurpose, DavConnectionStatus,
-    DavEntry, LocalInspectionResponse, ReaderStore, WorkSummary,
+    DavEntry, LocalInspectionResponse, ReaderSettings, ReaderStore, WorkSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -477,6 +477,19 @@ pub async fn set_sync_offline(offline: bool, target_id: Option<String>, adapter:
     }).await
 }
 
+#[tauri::command]
+pub async fn set_sync_schema_version(
+    schema_version: u32,
+    target_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<SyncStateSummary, String> {
+    run(&adapter, move |store, _| {
+        store.set_sync_schema_version(schema_version).map_err(ipc_error)?;
+        sync::get_sync_state(&store, target_id.as_deref().unwrap_or("webdav")).map_err(ipc_error)
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SyncBackend {
@@ -489,6 +502,15 @@ pub struct SyncNowResponse {
     outcome: SyncOutcome,
     state: SyncStateSummary,
     works: Vec<WorkSummary>,
+    settings: ReaderSettings,
+}
+
+#[derive(Serialize)]
+pub struct UpgradeSyncSchemaResponse {
+    migration: UpgradeMigrationOutcome,
+    state: SyncStateSummary,
+    works: Vec<WorkSummary>,
+    settings: ReaderSettings,
 }
 
 #[tauri::command]
@@ -555,8 +577,51 @@ pub async fn sync_now(
             outcome,
             state: sync::get_sync_state(&store, &target_id).map_err(ipc_error)?,
             works: store.list_works().map_err(ipc_error)?,
+            settings: store.get_reader_settings().map_err(ipc_error)?,
         })
     }).await
+}
+
+#[tauri::command]
+pub async fn upgrade_sync_schema_v2(
+    target_id: String,
+    backend: SyncBackend,
+    account_id: Option<String>,
+    directory_path: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<UpgradeSyncSchemaResponse, String> {
+    run(&adapter, move |store, data_dir| {
+        check_online(&store).map_err(ipc_error)?;
+        let device_id = store.sync_device_id().map_err(ipc_error)?;
+        let migration = match backend {
+            SyncBackend::Webdav => {
+                let id = account_id
+                    .as_deref()
+                    .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+                let dav = client_for_purpose(&store, id, DavAccountPurpose::Sync).map_err(ipc_error)?;
+                sync::upgrade_sync_schema_v2(&store, &WebDavSyncAdapter::new(&target_id, dav), &device_id)
+                    .map_err(ipc_error)?
+            }
+            SyncBackend::Directory => {
+                let directory = directory_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map_or_else(|| data_dir.join("sync-test-dir"), PathBuf::from);
+                sync::upgrade_sync_schema_v2(
+                    &store,
+                    &DirectorySyncAdapter::new(&target_id, &directory),
+                    &device_id,
+                )
+                .map_err(ipc_error)?
+            }
+        };
+        Ok(UpgradeSyncSchemaResponse {
+            migration,
+            state: sync::get_sync_state(&store, &target_id).map_err(ipc_error)?,
+            works: store.list_works().map_err(ipc_error)?,
+            settings: store.get_reader_settings().map_err(ipc_error)?,
+        })
+    })
+    .await
 }
 
 #[cfg(dev_checks)]
@@ -595,6 +660,7 @@ pub async fn sync_manual_checks(
 pub struct ResolveConflictResponse {
     state: SyncStateSummary,
     works: Vec<WorkSummary>,
+    settings: ReaderSettings,
     refreshed: bool,
 }
 
@@ -612,6 +678,7 @@ pub async fn resolve_sync_conflict(
         Ok(ResolveConflictResponse {
             state: sync::get_sync_state(&store, &target_id).map_err(ipc_error)?,
             works: store.list_works().map_err(ipc_error)?,
+            settings: store.get_reader_settings().map_err(ipc_error)?,
             refreshed,
         })
     }).await
@@ -620,7 +687,7 @@ pub async fn resolve_sync_conflict(
 #[cfg(test)]
 mod tests {
     use super::resolve_transfer_guards;
-    use reader_core::{ReadingDirection, SourceRecord};
+    use reader_core::{PageTurnDirection, ReadingDirection, SourceRecord};
 
     fn sample_placeholder(account_id: &str, href: &str, size: Option<u64>, etag: Option<&str>) -> SourceRecord {
         SourceRecord {
@@ -638,6 +705,7 @@ mod tests {
             edition_label: None,
             detected_direction: None,
             direction_pref: ReadingDirection::Auto,
+            page_turn_direction: PageTurnDirection::Auto,
             dav_account_id: Some(account_id.into()),
             dav_href: Some(href.into()),
             dav_etag: etag.map(str::to_owned),
