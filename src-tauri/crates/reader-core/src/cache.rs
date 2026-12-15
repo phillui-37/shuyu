@@ -506,34 +506,34 @@ impl BookCache {
         Ok(affected)
     }
 
-    fn unlink_blob(&self, relative_name: &str) -> Result<u64, CoreError> {
+    fn unlink_blob(&self, relative_name: &str) -> Result<Option<u64>, CoreError> {
         let path = self.root.join(relative_name);
         if path.parent() != Some(self.root.as_path()) {
-            return Ok(0);
+            return Ok(None);
         }
         let len = fs::metadata(&path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
         match fs::remove_file(&path) {
-            Ok(()) => Ok(len),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Ok(()) => Ok(Some(len)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn prune_orphan_blobs(
+    fn prune_orphan_blobs_in_tx(
         &self,
-        store: &ReaderStore,
+        tx: &Transaction<'_>,
         protected: &HashSet<String>,
     ) -> Result<(usize, u64), CoreError> {
         let mut referenced: HashSet<String> = HashSet::new();
         {
-            let mut stmt = store.conn.prepare("SELECT DISTINCT relative_path FROM book_cache")?;
+            let mut stmt = tx.prepare("SELECT DISTINCT relative_path FROM book_cache")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 referenced.insert(row?);
             }
         }
         {
-            let mut stmt = store.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT url FROM sources WHERE content_missing = 0 AND url <> ''",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -554,9 +554,10 @@ impl BookCache {
             if referenced.contains(&name) || protected.contains(&name) {
                 continue;
             }
-            let bytes = self.unlink_blob(&name)?;
-            removed += 1;
-            freed = freed.saturating_add(bytes);
+            if let Some(bytes) = self.unlink_blob(&name)? {
+                removed += 1;
+                freed = freed.saturating_add(bytes);
+            }
         }
         Ok((removed, freed))
     }
@@ -606,22 +607,21 @@ impl BookCache {
             [&relative_path],
             |row| row.get(0),
         )?;
-        let (remove_blob, affected_source_ids) = if remaining_refs == 0 {
+        let (removed_blobs, freed_bytes, affected_source_ids) = if remaining_refs == 0 {
             let mut removed_set = HashSet::new();
             removed_set.insert(relative_path.clone());
             let affected = self.mark_sources_missing_for_blobs(&tx, &removed_set)?;
-            (true, affected)
+            // Unlink under the Immediate writer lock so concurrent ensure_cached cannot publish
+            // the same SHA-256 blob between commit and unlink.
+            match self.unlink_blob(&relative_path)? {
+                Some(bytes) => (1, bytes, affected),
+                None => (0, 0, affected),
+            }
         } else {
-            (false, Vec::new())
+            (0, 0, Vec::new())
         };
         tx.commit()?;
 
-        let (removed_blobs, freed_bytes) = if remove_blob {
-            let bytes = self.unlink_blob(&relative_path)?;
-            (1, bytes)
-        } else {
-            (0, 0)
-        };
         let status = self.status(store)?;
         let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
         Ok(BookCachePruneReport {
@@ -659,20 +659,19 @@ impl BookCache {
             removed_rel_names.insert(rel_name);
         }
         let affected_source_ids = self.mark_sources_missing_for_blobs(&tx, &removed_rel_names)?;
-        tx.commit()?;
 
         let mut removed_blobs = 0usize;
         let mut freed_bytes = 0u64;
         for rel_name in &removed_rel_names {
-            let bytes = self.unlink_blob(rel_name)?;
-            if bytes > 0 {
+            if let Some(bytes) = self.unlink_blob(rel_name)? {
                 removed_blobs += 1;
                 freed_bytes = freed_bytes.saturating_add(bytes);
             }
         }
-        let (orphan_blobs, orphan_bytes) = self.prune_orphan_blobs(store, &protected)?;
+        let (orphan_blobs, orphan_bytes) = self.prune_orphan_blobs_in_tx(&tx, &protected)?;
         removed_blobs += orphan_blobs;
         freed_bytes = freed_bytes.saturating_add(orphan_bytes);
+        tx.commit()?;
 
         let status = self.status(store)?;
         let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);
@@ -704,9 +703,8 @@ impl BookCache {
         };
 
         let pinned = self.protected_relative_names(pinned_paths);
-        let (orphan_blobs, orphan_bytes) = self.prune_orphan_blobs(store, &pinned)?;
-
         let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
+        let (orphan_blobs, orphan_bytes) = self.prune_orphan_blobs_in_tx(&tx, &pinned)?;
         let grouped: Vec<(String, String, String, u64)> = {
             let mut stmt = tx.prepare(
                 "SELECT relative_path,
@@ -760,15 +758,16 @@ impl BookCache {
             total_bytes = total_bytes.saturating_sub(size);
         }
         let affected_source_ids = self.mark_sources_missing_for_blobs(&tx, &to_unlink)?;
-        tx.commit()?;
 
         let mut removed_blobs = orphan_blobs;
         let mut freed_bytes = orphan_bytes;
         for rel_name in &to_unlink {
-            let bytes = self.unlink_blob(rel_name)?;
-            removed_blobs += 1;
-            freed_bytes = freed_bytes.saturating_add(bytes);
+            if let Some(bytes) = self.unlink_blob(rel_name)? {
+                removed_blobs += 1;
+                freed_bytes = freed_bytes.saturating_add(bytes);
+            }
         }
+        tx.commit()?;
 
         let status = self.status(store)?;
         let exceeds_limit = status.max_bytes.is_some_and(|cap| status.total_bytes > cap);

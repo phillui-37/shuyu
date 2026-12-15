@@ -714,7 +714,7 @@ export function WebDavScreen() {
         <p class="meta">
           目前快取 {state.bookCacheStatus?.blobCount ?? 0} 個書檔（{state.bookCacheStatus?.entryCount ?? 0} 筆紀錄），超過上限時會自動淘汰最久未閱讀的快取檔案。清除快取會保留書架紀錄、封面與閱讀進度，不會影響本機匯入書籍。
         </p>
-        <Show when={state.bookCacheStatus && state.bookCacheStatus.maxBytes != null && state.bookCacheStatus.totalBytes > state.bookCacheStatus.maxBytes}>
+        <Show when={!cacheWarning() && state.bookCacheStatus && state.bookCacheStatus.maxBytes != null && state.bookCacheStatus.totalBytes > state.bookCacheStatus.maxBytes}>
           <p class="alert" role="alert">
             目前快取大小（{formatCacheBytes(state.bookCacheStatus!.totalBytes)}）超過設定上限（{formatCacheBytes(state.bookCacheStatus!.maxBytes!)}），因單本或開啟中書檔大於上限而暫時保留。
           </p>
@@ -787,7 +787,7 @@ export function WebDavScreen() {
               id="btn-clear-all-cache"
               type="button"
               class="btn quiet"
-              disabled={cacheBusy() || downloadBusy() || (state.bookCacheStatus?.blobCount ?? 0) === 0}
+              disabled={cacheBusy() || downloadBusy() || ((state.bookCacheStatus?.blobCount ?? 0) === 0 && (state.bookCacheStatus?.entryCount ?? 0) === 0)}
               onClick={() => setConfirmClearAll(true)}
             >
               清除全部快取
