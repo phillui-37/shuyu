@@ -7,7 +7,8 @@ import { computeThumbnailDimensions, workCoverSrc } from "../coverThumbnail.ts";
 import { createMockStage3 } from "../mock-stage3.ts";
 import { mockSetRemotePosition } from "../mock.ts";
 import {
-  applyBookCacheProgress, applyDavCacheResult, buildNextcloudDavUrl, DEFAULT_SYNC_HREF, NEXTCLOUD_URL_PLACEHOLDER,
+  applyBookCacheProgress, applyDavCacheResult, buildNextcloudDavUrl, canAutoRedownloadMissingSource,
+  DEFAULT_SYNC_HREF, formatCacheBytes, formatOversizedCacheWarning, NEXTCLOUD_URL_PLACEHOLDER,
   confirmRecovery, createOperationScope, davReadOptions, formatSyncConflict, manualChecksWebdavHref,
   parseIpcErrorCode, validateCustomDavUrl,
 } from "../stage3-helpers.ts";
@@ -535,4 +536,95 @@ test("bookshelf thumbnail helpers bound dimensions, prefer cached coverUrl, and 
   assert.equal(restored.outcome.status, "synced");
   assert.equal(restored.state.pendingChangesCount, 0);
   assert.equal(restored.works.find((item) => item.workId === work.workId)?.coverDataUrl, cover);
+});
+
+test("book cache IPC tracks usage, enforces LRU capacity, warns on oversized single book, and clears entries", async () => {
+  const accountId = "cache-mgmt-books";
+  await ipc.saveWebdavConfig({ ...CONFIG, accountId, purpose: "books" });
+  await ipc.clearAllBookCache();
+  await ipc.setBookCacheLimit(null);
+
+  const epubRes = await ipc.cacheWebdavBook({ accountId, href: "coastal-night-train.epub", requestId: "c1" });
+  const pdfRes = await ipc.cacheWebdavBook({ accountId, href: "sample.pdf", requestId: "c2" });
+  const txtRes = await ipc.cacheWebdavBook({ accountId, href: "novels/sample.txt", requestId: "c3" });
+
+  // Import the EPUB as a shelf source so we can verify contentMissing updates on clear/eviction.
+  const worksAfterImport = await ipc.upsertSourceAndPosition({
+    providerId: epubRes.inspection.providerId,
+    identityKey: epubRes.inspection.identityKey || "local-epub:test-cache",
+    title: "Coastal Cache Test",
+    author: "Tester",
+    url: epubRes.cached.entry.path,
+    fileHash: epubRes.cached.entry.sha256,
+    fileSize: epubRes.cached.entry.size,
+    position: position(2),
+  }, { accountId, href: epubRes.cached.entry.href });
+  const linkedSource = worksAfterImport
+    .flatMap((work) => work.editions.flatMap((edition) => edition.sources))
+    .find((item) => item.url === epubRes.cached.entry.path);
+  assert.ok(linkedSource);
+
+  // Touch the EPUB by opening it -> PDF becomes oldest (LRU).
+  await ipc.openLocalBook(linkedSource.sourceId);
+
+  const fullStatus = await ipc.getBookCacheStatus();
+  assert.equal(fullStatus.entryCount, 3);
+  assert.equal(fullStatus.blobCount, 3);
+  assert.equal(fullStatus.maxBytes, null);
+
+  // Set limit to hold EPUB + TXT but not PDF -> PDF must be evicted first.
+  const capTwo = epubRes.cached.entry.size + txtRes.cached.entry.size;
+  const lowered = await ipc.setBookCacheLimit(capTwo);
+  assert.equal(lowered.report.removedBlobs, 1);
+  assert.equal(lowered.report.exceedsLimit, false);
+  const rootListing = await ipc.listWebdavDirectory(accountId, "");
+  assert.equal(rootListing.entries.find((e) => e.href === "sample.pdf")?.cached, false);
+  assert.equal(rootListing.entries.find((e) => e.href === "coastal-night-train.epub")?.cached, true);
+
+  // Lower cap below a single book's size -> evicts remaining 2 books and marks linked EPUB contentMissing=true.
+  const capSmall = 100;
+  const loweredBelowOne = await ipc.setBookCacheLimit(capSmall);
+  assert.equal(loweredBelowOne.report.removedBlobs, 2);
+  assert.equal(loweredBelowOne.report.exceedsLimit, false);
+  const evictedSource = sourceIn(loweredBelowOne.works, linkedSource.sourceId);
+  assert.equal(evictedSource.contentMissing, true);
+  assert.equal(evictedSource.davAccountId, accountId);
+  assert.equal(evictedSource.davHref, "coastal-night-train.epub");
+  assert.equal(evictedSource.position?.chapterId, "2");
+
+  // Oversized single book download: PDF (> capSmall) stays cached and flags exceedsLimit=true.
+  const oversizedFirst = await ipc.cacheWebdavBook({ accountId, href: "sample.pdf", requestId: "c4" });
+  assert.equal(oversizedFirst.cachePrune?.exceedsLimit, true);
+  assert.equal(oversizedFirst.cachePrune?.status.blobCount, 1);
+  assert.equal(oversizedFirst.cachePrune?.status.totalBytes, pdfRes.cached.entry.size);
+
+  // Downloading another oversized book evicts the previous one, keeps the new book, and still flags exceedsLimit=true.
+  const oversizedDownload = await ipc.cacheWebdavBook({ accountId, href: "coastal-night-train.epub", requestId: "c4b" });
+  assert.equal(oversizedDownload.cachePrune?.removedBlobs, 1);
+  assert.equal(oversizedDownload.cachePrune?.exceedsLimit, true);
+  assert.equal(oversizedDownload.cachePrune?.status.blobCount, 1);
+  const warnText = formatOversizedCacheWarning(
+    oversizedDownload.cached.entry.size,
+    capSmall,
+    oversizedDownload.cachePrune?.removedBlobs ?? 0,
+  );
+  assert.ok(warnText.includes(formatCacheBytes(oversizedDownload.cached.entry.size)));
+  assert.ok(warnText.includes(formatCacheBytes(capSmall)));
+
+  // Auto re-download eligibility: true online with matching book account, false when offline or unbound.
+  const accounts = await ipc.listWebdavConfigs("books");
+  assert.equal(canAutoRedownloadMissingSource(evictedSource, accounts, false), true);
+  assert.equal(canAutoRedownloadMissingSource(evictedSource, accounts, true), false);
+  assert.equal(canAutoRedownloadMissingSource({ ...evictedSource, davAccountId: null }, accounts, false), false);
+
+  // Clear single entry & clear all.
+  await ipc.setBookCacheLimit(null);
+  const clearedOne = await ipc.clearBookCacheEntry(accountId, "coastal-night-train.epub");
+  assert.equal(clearedOne.report.removedBlobs, 1);
+  assert.equal(clearedOne.report.status.blobCount, 0);
+
+  await ipc.cacheWebdavBook({ accountId, href: "sample.pdf", requestId: "c5" });
+  const clearedAll = await ipc.clearAllBookCache();
+  assert.equal(clearedAll.report.removedBlobs, 1);
+  assert.equal(clearedAll.report.status.totalBytes, 0);
 });

@@ -548,6 +548,10 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "get_cached_webdav_directory": return stage3.getCachedDirectory(args.accountId, args.href);
     case "batch_import_webdav_records": return stage3.batchImport(args.accountId, args.dirHref, args.entries, args.expectedGeneration);
     case "cache_webdav_book": return stage3.cacheBook(args);
+    case "get_book_cache_status": return stage3.getBookCacheStatus();
+    case "set_book_cache_limit": return stage3.setBookCacheLimit(args.maxBytes ?? null, args.activeSourceId ?? null);
+    case "clear_book_cache_entry": return stage3.clearBookCacheEntry(args.accountId, args.href, args.activeSourceId ?? null);
+    case "clear_all_book_cache": return stage3.clearAllBookCache(args.activeSourceId ?? null);
     case "get_sync_state": return stage3.summary(args.targetId);
     case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
     case "set_sync_schema_version": return stage3.setSchemaVersion(args.schemaVersion, args.targetId ?? undefined);
@@ -816,6 +820,7 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
         }
       }
       if (!src.contentMissing && work.status === "unread") work.status = "reading";
+      if (!src.contentMissing && src.url) stage3.touchCacheByPath(src.url);
       const sampleTxt: TxtDocumentPayload | null =
         fmt === "txt"
           ? {

@@ -1,6 +1,7 @@
 import { buildNextcloudDavUrl, manualChecksWebdavHref, MANUAL_CHECKS_FILENAME, MANUAL_CHECKS_SUBDIR, validateCustomDavUrl } from "./stage3-helpers.ts";
 import type {
-  BookCacheProgress, CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
+  BookCacheMutationResponse, BookCacheProgress, BookCachePruneReport, BookCacheStatus,
+  CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
   ConflictChoice, DavAccountPublic, DavAccountPurpose, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
   ManualChecksSyncOutcome, ProviderSpreadAcceptance, ReaderSettings,
   SaveDavAccountInput, SourcePosition, SourceRecord, RecoveryConfirmation, RecoveryPreview,
@@ -205,6 +206,115 @@ export function createMockStage3(
   let lastBackupPath: string | null = null;
   let revision = 0;
   let batchSeq = 0;
+  let maxCacheBytes: number | null = null;
+  let accessSeq = 0;
+  const nextAccessIso = () => new Date(Date.parse(TICK) + (++accessSeq) * 1000).toISOString();
+  const blobKeyFor = (entry: Pick<CachedBookEntry, "sha256" | "path">) => {
+    const ext = entry.path.split(".").pop()?.toLowerCase() ?? "bin";
+    return `${entry.sha256}.${ext}`;
+  };
+  const protectedBlobKeys = (activeSourceId?: string | null, extraPaths: string[] = []): Set<string> => {
+    const paths = new Set(extraPaths);
+    if (activeSourceId) {
+      const active = sources().find((item) => item.sourceId === activeSourceId);
+      if (active?.url) paths.add(active.url);
+    }
+    const keys = new Set<string>();
+    for (const { entry } of cache.values()) {
+      if (paths.has(entry.path)) keys.add(blobKeyFor(entry));
+    }
+    return keys;
+  };
+  const markSourcesMissingForPaths = (removedPaths: Set<string>): string[] => {
+    const affected: string[] = [];
+    for (const source of sources()) {
+      if (!source.contentMissing && source.url && removedPaths.has(source.url)) {
+        source.contentMissing = true;
+        affected.push(source.sourceId);
+      }
+    }
+    return affected;
+  };
+  const getCacheStatus = (): BookCacheStatus => {
+    const blobs = new Map<string, number>();
+    for (const { entry } of cache.values()) {
+      const bKey = blobKeyFor(entry);
+      if (!blobs.has(bKey)) blobs.set(bKey, entry.size);
+    }
+    let totalBytes = 0;
+    for (const size of blobs.values()) totalBytes += size;
+    return {
+      totalBytes,
+      blobCount: blobs.size,
+      entryCount: cache.size,
+      maxBytes: maxCacheBytes,
+    };
+  };
+  const enforceCacheCapacity = (pinnedPaths: string[] = [], activeSourceId?: string | null): BookCachePruneReport => {
+    if (maxCacheBytes === null) {
+      return {
+        removedEntries: 0,
+        removedBlobs: 0,
+        freedBytes: 0,
+        affectedSourceIds: [],
+        exceedsLimit: false,
+        status: getCacheStatus(),
+      };
+    }
+    const pinned = protectedBlobKeys(activeSourceId, pinnedPaths);
+    const groups = new Map<string, { keys: string[]; paths: Set<string>; size: number; lastAccessed: string; firstCached: string }>();
+    for (const [mapKey, { entry }] of cache.entries()) {
+      const bKey = blobKeyFor(entry);
+      const accessed = entry.lastAccessedAt ?? entry.cachedAt;
+      const existing = groups.get(bKey);
+      if (existing) {
+        existing.keys.push(mapKey);
+        existing.paths.add(entry.path);
+        if (accessed > existing.lastAccessed) existing.lastAccessed = accessed;
+        if (entry.cachedAt < existing.firstCached) existing.firstCached = entry.cachedAt;
+      } else {
+        groups.set(bKey, {
+          keys: [mapKey],
+          paths: new Set([entry.path]),
+          size: entry.size,
+          lastAccessed: accessed,
+          firstCached: entry.cachedAt,
+        });
+      }
+    }
+    let totalBytes = 0;
+    for (const group of groups.values()) totalBytes += group.size;
+    const ordered = [...groups.entries()].sort((a, b) =>
+      a[1].lastAccessed.localeCompare(b[1].lastAccessed)
+      || a[1].firstCached.localeCompare(b[1].firstCached)
+      || a[0].localeCompare(b[0]),
+    );
+    let removedEntries = 0;
+    let removedBlobs = 0;
+    let freedBytes = 0;
+    const removedPaths = new Set<string>();
+    for (const [bKey, group] of ordered) {
+      if (totalBytes <= maxCacheBytes) break;
+      if (pinned.has(bKey)) continue;
+      for (const mapKey of group.keys) {
+        if (cache.delete(mapKey)) removedEntries += 1;
+      }
+      for (const p of group.paths) removedPaths.add(p);
+      removedBlobs += 1;
+      freedBytes += group.size;
+      totalBytes = Math.max(0, totalBytes - group.size);
+    }
+    const affectedSourceIds = markSourcesMissingForPaths(removedPaths);
+    const status = getCacheStatus();
+    return {
+      removedEntries,
+      removedBlobs,
+      freedBytes,
+      affectedSourceIds,
+      exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes,
+      status,
+    };
+  };
   const currentSettings = (): ReaderSettings =>
     copy(getSettings?.() ?? {
       fontSize: 19,
@@ -577,9 +687,10 @@ export function createMockStage3(
           } else {
             const inspected = await inspect(path);
             const info = inspected.inspection;
+            const stamp = nextAccessIso();
             const entry: CachedBookEntry = {
               accountId, href: book.href, etag: book.etag, sha256: info.fileHash, size: info.fileSize,
-              path, cachedAt: TICK, lastVerifiedAt: TICK, stale: false,
+              path, cachedAt: stamp, lastVerifiedAt: stamp, lastAccessedAt: stamp, stale: false,
             };
             if (!matches(entry)) {
               refreshError = input.expectedSha256 && input.expectedSha256 !== entry.sha256
@@ -598,11 +709,17 @@ export function createMockStage3(
         if (account(accountId, "books") !== configured) throw error("preconditionFailed", "WebDAV 帳戶已變更。");
         const { inspected } = cached;
         const info = inspected.inspection;
-        const entry = { ...cached.entry, stale: Boolean(refreshError) };
+        const entry: CachedBookEntry = {
+          ...cached.entry,
+          lastAccessedAt: nextAccessIso(),
+          stale: Boolean(refreshError),
+        };
         received = entry.size;
         emit("verifying", entry.size);
         cache.set(key, { entry, inspected });
         let recovery: RecoveryPreview & { contentChanged: boolean } = { confirmationRequired: false, contentChanged: false };
+        let resolvedSourceId: string | undefined;
+        let worksChanged = false;
         if (input.sourceId) {
           const source = sources().find((item) => item.sourceId === input.sourceId);
           if (!source) throw error("notFound", "找不到來源。");
@@ -614,27 +731,113 @@ export function createMockStage3(
           if (!recovery.confirmationRequired) {
             const duplicate = deduplicateMockPlaceholder(works(), source, info, path, { accountId, href: book.href });
             if (duplicate) {
-              emit(entry.stale ? "stale" : "ready", entry.size);
-              return { ...inspected, cached: { entry, refreshError }, ...recovery, resolvedSourceId: duplicate.sourceId, works: copy(works()) };
+              resolvedSourceId = duplicate.sourceId;
+              worksChanged = true;
+            } else {
+              const readingKnownAlias = Boolean(
+                source.davAccountId && source.davHref
+                && source.davAliases?.some((alias) => alias.accountId === accountId && alias.href === book.href),
+              );
+              Object.assign(source, {
+                url: path, fileHash: info.fileHash, fileSize: info.fileSize,
+                ...(readingKnownAlias ? {} : { davAccountId: accountId, davHref: book.href }),
+                contentMissing: false, davEtag: null,
+              });
+              enrichMockPlaceholder(source, info, works().find((work) => work.workId === source.workId));
+              resolvedSourceId = input.sourceId;
+              worksChanged = true;
             }
-            const readingKnownAlias = Boolean(
-              source.davAccountId && source.davHref
-              && source.davAliases?.some((alias) => alias.accountId === accountId && alias.href === book.href),
-            );
-            Object.assign(source, {
-              url: path, fileHash: info.fileHash, fileSize: info.fileSize,
-              ...(readingKnownAlias ? {} : { davAccountId: accountId, davHref: book.href }),
-              contentMissing: false, davEtag: null,
-            });
-            enrichMockPlaceholder(source, info, works().find((work) => work.workId === source.workId));
           }
         }
+        const cachePrune = enforceCacheCapacity([entry.path]);
+        if (cachePrune.affectedSourceIds.length > 0) worksChanged = true;
         emit(entry.stale ? "stale" : "ready", entry.size);
-        return { ...inspected, cached: { entry, refreshError }, ...recovery, resolvedSourceId: input.sourceId && !recovery.confirmationRequired ? input.sourceId : undefined, works: input.sourceId && !recovery.confirmationRequired ? copy(works()) : undefined };
+        return {
+          ...inspected,
+          cached: { entry, refreshError },
+          ...recovery,
+          resolvedSourceId,
+          works: worksChanged ? copy(works()) : undefined,
+          cachePrune,
+        };
       } catch (err) {
         emit("error");
         throw err;
       }
+    },
+    getBookCacheStatus: getCacheStatus,
+    touchCacheByPath(filePath: string) {
+      for (const item of cache.values()) {
+        if (item.entry.path === filePath) item.entry.lastAccessedAt = nextAccessIso();
+      }
+    },
+    setBookCacheLimit(maxBytes: number | null, activeSourceId?: string | null): BookCacheMutationResponse {
+      maxCacheBytes = maxBytes != null && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : null;
+      const report = enforceCacheCapacity([], activeSourceId);
+      return { report, works: copy(works()) };
+    },
+    clearBookCacheEntry(accountId: string, href: string, activeSourceId?: string | null): BookCacheMutationResponse {
+      const normalized = safeHref(href);
+      const key = JSON.stringify([accountId, normalized]);
+      const existing = cache.get(key);
+      if (!existing) {
+        const status = getCacheStatus();
+        return {
+          report: {
+            removedEntries: 0, removedBlobs: 0, freedBytes: 0, affectedSourceIds: [],
+            exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes, status,
+          },
+          works: copy(works()),
+        };
+      }
+      const bKey = blobKeyFor(existing.entry);
+      if (protectedBlobKeys(activeSourceId).has(bKey)) {
+        throw error("preconditionFailed", "目前開啟中的書檔無法清除快取。");
+      }
+      cache.delete(key);
+      const stillReferenced = [...cache.values()].some((item) => blobKeyFor(item.entry) === bKey);
+      const affectedSourceIds = stillReferenced ? [] : markSourcesMissingForPaths(new Set([existing.entry.path]));
+      const status = getCacheStatus();
+      return {
+        report: {
+          removedEntries: 1,
+          removedBlobs: stillReferenced ? 0 : 1,
+          freedBytes: stillReferenced ? 0 : existing.entry.size,
+          affectedSourceIds,
+          exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes,
+          status,
+        },
+        works: copy(works()),
+      };
+    },
+    clearAllBookCache(activeSourceId?: string | null): BookCacheMutationResponse {
+      const protectedKeys = protectedBlobKeys(activeSourceId);
+      let removedEntries = 0;
+      const removedBlobs = new Map<string, number>();
+      const removedPaths = new Set<string>();
+      for (const [key, { entry }] of [...cache.entries()]) {
+        const bKey = blobKeyFor(entry);
+        if (protectedKeys.has(bKey)) continue;
+        cache.delete(key);
+        removedEntries += 1;
+        if (!removedBlobs.has(bKey)) removedBlobs.set(bKey, entry.size);
+        removedPaths.add(entry.path);
+      }
+      const affectedSourceIds = markSourcesMissingForPaths(removedPaths);
+      let freedBytes = 0;
+      for (const size of removedBlobs.values()) freedBytes += size;
+      const status = getCacheStatus();
+      return {
+        report: {
+          removedEntries,
+          removedBlobs: removedBlobs.size,
+          freedBytes,
+          affectedSourceIds,
+          exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes,
+          status,
+        },
+        works: copy(works()),
+      };
     },
     summary,
     setOffline(value: boolean, targetId = "webdav") {
