@@ -408,6 +408,97 @@ pub async fn clear_all_book_cache(
     Ok(response)
 }
 
+#[tauri::command]
+pub async fn clear_source_cache(
+    source_id: String,
+    active_source_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheMutationResponse, String> {
+    let cache = adapter.book_cache.clone();
+    let response = run(&adapter, move |store, _| {
+        let protected = protected_paths_for_source(&store, &cache, active_source_id.as_deref())
+            .map_err(ipc_error)?;
+        let report = cache
+            .clear_source(&store, &source_id, &protected)
+            .map_err(ipc_error)?;
+        let works = store.list_works().map_err(ipc_error)?;
+        Ok(BookCacheMutationResponse { report, works })
+    })
+    .await?;
+    for sid in &response.report.affected_source_ids {
+        adapter.invalidate_epub_cache(sid);
+    }
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn delete_source(
+    source_id: String,
+    active_source_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheMutationResponse, String> {
+    if active_source_id.as_deref().map(str::trim) == Some(source_id.trim()) {
+        return Err(ipc_error(CoreError::PreconditionFailed));
+    }
+    let cache = adapter.book_cache.clone();
+    let (response, deleted_ids) = run(&adapter, move |mut store, _| {
+        let protected = protected_paths_for_source(&store, &cache, active_source_id.as_deref())
+            .map_err(ipc_error)?;
+        let outcome = store.delete_source(&source_id).map_err(ipc_error)?;
+        let report = cache
+            .clear_unreferenced_bindings(&store, &outcome.removed_dav_bindings, &protected)
+            .map_err(ipc_error)?;
+        Ok((
+            BookCacheMutationResponse {
+                report,
+                works: outcome.works,
+            },
+            outcome.deleted_source_ids,
+        ))
+    })
+    .await?;
+    for sid in &deleted_ids {
+        adapter.invalidate_epub_cache(sid);
+    }
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn delete_work(
+    work_id: String,
+    active_source_id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BookCacheMutationResponse, String> {
+    let cache = adapter.book_cache.clone();
+    let (response, deleted_ids) = run(&adapter, move |mut store, _| {
+        if let Some(active_id) = active_source_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(active) = store.get_source(active_id).map_err(ipc_error)? {
+                if active.work_id == work_id {
+                    return Err(ipc_error(CoreError::PreconditionFailed));
+                }
+            }
+        }
+        let protected = protected_paths_for_source(&store, &cache, active_source_id.as_deref())
+            .map_err(ipc_error)?;
+        let outcome = store.delete_work(&work_id).map_err(ipc_error)?;
+        let report = cache
+            .clear_unreferenced_bindings(&store, &outcome.removed_dav_bindings, &protected)
+            .map_err(ipc_error)?;
+        Ok((
+            BookCacheMutationResponse {
+                report,
+                works: outcome.works,
+            },
+            outcome.deleted_source_ids,
+        ))
+    })
+    .await?;
+    for sid in &deleted_ids {
+        adapter.invalidate_epub_cache(sid);
+    }
+    Ok(response)
+}
+
 fn resolve_transfer_guards<'a>(
     bypass_transfer_validators: bool,
     expected_size: Option<u64>,

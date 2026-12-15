@@ -847,6 +847,169 @@ export function createMockStage3(
         works: copy(works()),
       };
     },
+    clearSourceCache(sourceId: string, activeSourceId?: string | null): BookCacheMutationResponse {
+      const source = sources().find((item) => item.sourceId === sourceId);
+      if (!source) throw error("notFound", "找不到來源。");
+      const matchingEntries = [...cache.entries()].filter(([, { entry }]) => entry.path === source.url);
+      if (!matchingEntries.length) {
+        const status = getCacheStatus();
+        return {
+          report: {
+            removedEntries: 0, removedBlobs: 0, freedBytes: 0, affectedSourceIds: [],
+            exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes, status,
+          },
+          works: copy(works()),
+        };
+      }
+      const bKey = blobKeyFor(matchingEntries[0]![1].entry);
+      if (protectedBlobKeys(activeSourceId).has(bKey)) {
+        throw error("preconditionFailed", "目前開啟中的書檔無法清除快取。");
+      }
+      const bindings: Array<[string, string]> = [];
+      if (source.davAccountId && source.davHref) {
+        bindings.push([source.davAccountId, source.davHref.replace(/^\/+/u, "")]);
+      }
+      for (const alias of source.davAliases ?? []) {
+        const norm = alias.href.replace(/^\/+/u, "");
+        if (!bindings.some(([a, h]) => a === alias.accountId && h === norm)) {
+          bindings.push([alias.accountId, norm]);
+        }
+      }
+      let removedEntries = 0;
+      for (const [acc, href] of bindings) {
+        const shared = sources().some((other) => other.sourceId !== sourceId && !other.contentMissing && (
+          (other.davAccountId === acc && other.davHref?.replace(/^\/+/u, "") === href)
+          || other.davAliases?.some((alias) => alias.accountId === acc && alias.href.replace(/^\/+/u, "") === href)
+        ));
+        if (!shared && cache.delete(JSON.stringify([acc, href]))) removedEntries += 1;
+      }
+      const stillReferenced = [...cache.values()].some((item) => blobKeyFor(item.entry) === bKey)
+        || sources().some((other) => other.sourceId !== sourceId && !other.contentMissing && other.url === source.url);
+      let removedBlobs = 0;
+      let freedBytes = 0;
+      let affectedSourceIds: string[] = [];
+      if (!stillReferenced) {
+        removedBlobs = 1;
+        freedBytes = matchingEntries[0]![1].entry.size;
+        affectedSourceIds = markSourcesMissingForPaths(new Set([source.url]));
+      } else if (!source.contentMissing) {
+        source.contentMissing = true;
+        affectedSourceIds = [source.sourceId];
+      }
+      const status = getCacheStatus();
+      return {
+        report: {
+          removedEntries, removedBlobs, freedBytes, affectedSourceIds,
+          exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes, status,
+        },
+        works: copy(works()),
+      };
+    },
+    deleteSource(sourceId: string, activeSourceId?: string | null): BookCacheMutationResponse {
+      if (activeSourceId && activeSourceId === sourceId) {
+        throw error("preconditionFailed", "目前開啟中的來源無法刪除。");
+      }
+      const allWorks = works();
+      let deleted: SourceRecord | null = null;
+      for (let wi = allWorks.length - 1; wi >= 0; wi -= 1) {
+        const work = allWorks[wi]!;
+        for (let ei = work.editions.length - 1; ei >= 0; ei -= 1) {
+          const edition = work.editions[ei]!;
+          const idx = edition.sources.findIndex((item) => item.sourceId === sourceId);
+          if (idx >= 0) {
+            deleted = edition.sources.splice(idx, 1)[0]!;
+            if (edition.sources.length === 0) work.editions.splice(ei, 1);
+            if (work.editions.length === 0) allWorks.splice(wi, 1);
+            break;
+          }
+        }
+        if (deleted) break;
+      }
+      if (!deleted) throw error("notFound", "找不到來源。");
+      const bindings: Array<[string, string]> = [];
+      if (deleted.davAccountId && deleted.davHref) {
+        bindings.push([deleted.davAccountId, deleted.davHref.replace(/^\/+/u, "")]);
+      }
+      for (const alias of deleted.davAliases ?? []) {
+        bindings.push([alias.accountId, alias.href.replace(/^\/+/u, "")]);
+      }
+      const protectedKeys = protectedBlobKeys(activeSourceId);
+      let removedEntries = 0;
+      const removedBlobs = new Map<string, number>();
+      for (const [acc, href] of bindings) {
+        const stillBound = sources().some((other) =>
+          (other.davAccountId === acc && other.davHref?.replace(/^\/+/u, "") === href)
+          || other.davAliases?.some((alias) => alias.accountId === acc && alias.href.replace(/^\/+/u, "") === href),
+        );
+        if (stillBound) continue;
+        const mapKey = JSON.stringify([acc, href]);
+        const cached = cache.get(mapKey);
+        if (!cached) continue;
+        const bKey = blobKeyFor(cached.entry);
+        if (protectedKeys.has(bKey)) continue;
+        cache.delete(mapKey);
+        removedEntries += 1;
+        const stillUsed = [...cache.values()].some((item) => blobKeyFor(item.entry) === bKey)
+          || sources().some((other) => !other.contentMissing && other.url === cached.entry.path);
+        if (!stillUsed && !removedBlobs.has(bKey)) removedBlobs.set(bKey, cached.entry.size);
+      }
+      let freedBytes = 0;
+      for (const size of removedBlobs.values()) freedBytes += size;
+      const status = getCacheStatus();
+      return {
+        report: {
+          removedEntries, removedBlobs: removedBlobs.size, freedBytes, affectedSourceIds: [],
+          exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes, status,
+        },
+        works: copy(works()),
+      };
+    },
+    deleteWork(workId: string, activeSourceId?: string | null): BookCacheMutationResponse {
+      const allWorks = works();
+      const idx = allWorks.findIndex((work) => work.workId === workId);
+      if (idx < 0) throw error("notFound", "找不到作品。");
+      const targetWork = allWorks[idx]!;
+      const workSources = targetWork.editions.flatMap((edition) => edition.sources);
+      if (activeSourceId && workSources.some((item) => item.sourceId === activeSourceId)) {
+        throw error("preconditionFailed", "目前開啟中的作品無法刪除。");
+      }
+      allWorks.splice(idx, 1);
+      const protectedKeys = protectedBlobKeys(activeSourceId);
+      let removedEntries = 0;
+      const removedBlobs = new Map<string, number>();
+      for (const src of workSources) {
+        const bindings: Array<[string, string]> = [];
+        if (src.davAccountId && src.davHref) bindings.push([src.davAccountId, src.davHref.replace(/^\/+/u, "")]);
+        for (const alias of src.davAliases ?? []) bindings.push([alias.accountId, alias.href.replace(/^\/+/u, "")]);
+        for (const [acc, href] of bindings) {
+          const stillBound = sources().some((other) =>
+            (other.davAccountId === acc && other.davHref?.replace(/^\/+/u, "") === href)
+            || other.davAliases?.some((alias) => alias.accountId === acc && alias.href.replace(/^\/+/u, "") === href),
+          );
+          if (stillBound) continue;
+          const mapKey = JSON.stringify([acc, href]);
+          const cached = cache.get(mapKey);
+          if (!cached) continue;
+          const bKey = blobKeyFor(cached.entry);
+          if (protectedKeys.has(bKey)) continue;
+          cache.delete(mapKey);
+          removedEntries += 1;
+          const stillUsed = [...cache.values()].some((item) => blobKeyFor(item.entry) === bKey)
+            || sources().some((other) => !other.contentMissing && other.url === cached.entry.path);
+          if (!stillUsed && !removedBlobs.has(bKey)) removedBlobs.set(bKey, cached.entry.size);
+        }
+      }
+      let freedBytes = 0;
+      for (const size of removedBlobs.values()) freedBytes += size;
+      const status = getCacheStatus();
+      return {
+        report: {
+          removedEntries, removedBlobs: removedBlobs.size, freedBytes, affectedSourceIds: [],
+          exceedsLimit: status.maxBytes !== null && status.totalBytes > status.maxBytes, status,
+        },
+        works: copy(works()),
+      };
+    },
     summary,
     setOffline(value: boolean, targetId = "webdav") {
       offline = value;

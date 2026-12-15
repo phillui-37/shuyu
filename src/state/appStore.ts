@@ -159,6 +159,9 @@ export interface AppStoreActions {
   setBookCacheLimit: (maxBytes: number | null) => Promise<BookCacheMutationResponse>;
   clearBookCacheEntry: (accountId: string, href: string) => Promise<BookCacheMutationResponse>;
   clearAllBookCache: () => Promise<BookCacheMutationResponse>;
+  clearSourceCache: (sourceId: string) => Promise<BookCacheMutationResponse>;
+  deleteSource: (sourceId: string) => Promise<BookCacheMutationResponse>;
+  deleteWork: (workId: string) => Promise<BookCacheMutationResponse>;
   inspectCachedBook: (response: CacheWebDavBookResponse) => void;
   openBoundBook: (sourceId: string, response: CacheWebDavBookResponse) => Promise<void>;
   syncTargetId: () => string;
@@ -756,6 +759,53 @@ export function createAppStore(): AppStoreValue {
         draft.bookCacheStatus = result.report.status;
         draft.boot.works = result.works;
       });
+      return result;
+    },
+
+    async clearSourceCache(sourceId) {
+      const activeSourceId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const result = await ipc.clearSourceCache(sourceId, activeSourceId);
+      setState((draft) => {
+        draft.bookCacheStatus = result.report.status;
+        draft.boot.works = result.works;
+      });
+      return result;
+    },
+
+    async deleteSource(sourceId) {
+      const activeSourceId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const result = await ipc.deleteSource(sourceId, activeSourceId);
+      setState((draft) => {
+        draft.bookCacheStatus = result.report.status;
+        draft.boot.works = result.works;
+        const dlg = draft.dialog;
+        if (dlg.kind === "missing-content" && dlg.sourceId === sourceId) {
+          draft.dialog = { kind: "none" };
+        } else if (
+          (dlg.kind === "work-details" || dlg.kind === "shelf-tags")
+          && !result.works.some((w) => w.workId === dlg.workId)
+        ) {
+          draft.dialog = { kind: "none" };
+        }
+      });
+      void actions.refreshSyncState().catch(() => undefined);
+      return result;
+    },
+
+    async deleteWork(workId) {
+      const activeSourceId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
+      const result = await ipc.deleteWork(workId, activeSourceId);
+      setState((draft) => {
+        draft.bookCacheStatus = result.report.status;
+        draft.boot.works = result.works;
+        if (
+          (draft.dialog.kind === "work-details" || draft.dialog.kind === "shelf-tags")
+          && draft.dialog.workId === workId
+        ) {
+          draft.dialog = { kind: "none" };
+        }
+      });
+      void actions.refreshSyncState().catch(() => undefined);
       return result;
     },
 

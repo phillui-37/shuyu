@@ -147,6 +147,9 @@ interface CommandMap {
   set_book_cache_limit: { args: { maxBytes: number | null; activeSourceId?: string | null }; result: BookCacheMutationResponse };
   clear_book_cache_entry: { args: { accountId: string; href: string; activeSourceId?: string | null }; result: BookCacheMutationResponse };
   clear_all_book_cache: { args: { activeSourceId?: string | null }; result: BookCacheMutationResponse };
+  clear_source_cache: { args: { sourceId: string; activeSourceId?: string | null }; result: BookCacheMutationResponse };
+  delete_source: { args: { sourceId: string; activeSourceId?: string | null }; result: BookCacheMutationResponse };
+  delete_work: { args: { workId: string; activeSourceId?: string | null }; result: BookCacheMutationResponse };
   get_sync_state: { args: { targetId: string }; result: SyncStateSummary };
   set_sync_offline: { args: { offline: boolean; targetId?: string | null }; result: SyncStateSummary };
   set_sync_schema_version: { args: { schemaVersion: number; targetId?: string | null }; result: SyncStateSummary };
@@ -263,6 +266,12 @@ export const ipc = {
     call("clear_book_cache_entry", { accountId, href, activeSourceId: activeSourceId ?? null }),
   clearAllBookCache: (activeSourceId?: string | null) =>
     call("clear_all_book_cache", { activeSourceId: activeSourceId ?? null }),
+  clearSourceCache: (sourceId: string, activeSourceId?: string | null) =>
+    call("clear_source_cache", { sourceId, activeSourceId: activeSourceId ?? null }),
+  deleteSource: (sourceId: string, activeSourceId?: string | null) =>
+    call("delete_source", { sourceId, activeSourceId: activeSourceId ?? null }),
+  deleteWork: (workId: string, activeSourceId?: string | null) =>
+    call("delete_work", { workId, activeSourceId: activeSourceId ?? null }),
   getSyncState: (targetId: string) => call("get_sync_state", { targetId }),
   setSyncOffline: (offline: boolean, targetId?: string | null) =>
     call("set_sync_offline", { offline, targetId }),
