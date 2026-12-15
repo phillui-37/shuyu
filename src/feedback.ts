@@ -1,19 +1,46 @@
-const STORAGE_KEY = "shuyu.debug.feedback.v1";
+const LEGACY_KEY = "shuyu.debug.feedback.v1";
+const ENTRY_PREFIX = "shuyu.debug.feedback.v2.";
 
-export function loadFeedback(storage: Storage): string[] {
-  const raw = storage.getItem(STORAGE_KEY);
-  if (raw === null) return [];
-  const entries: unknown = JSON.parse(raw);
-  if (!Array.isArray(entries) || !entries.every((text) => typeof text === "string")) {
+interface FeedbackEntry {
+  id: string;
+  text: string;
+}
+
+export function isFeedbackKey(key: string | null) {
+  return key === null || key === LEGACY_KEY || key.startsWith(ENTRY_PREFIX);
+}
+
+export function loadFeedback(storage: Storage): FeedbackEntry[] {
+  const legacy: unknown = JSON.parse(storage.getItem(LEGACY_KEY) ?? "[]");
+  if (!Array.isArray(legacy) || !legacy.every((text) => typeof text === "string")) {
     throw new Error("問題清單格式錯誤");
   }
-  return entries;
+  // Older lists have immutable positions. A per-position marker removes a legacy
+  // item without rewriting the shared array or racing a migration in another tab.
+  const entries = legacy.map((text, i) => ({ id: `legacy-${i}`, text }))
+    .filter(({ id }) => storage.getItem(ENTRY_PREFIX + id) === null);
+  const added: FeedbackEntry[] = [];
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (!key?.startsWith(ENTRY_PREFIX + "note-")) continue;
+    const text = storage.getItem(key);
+    if (text !== null) added.push({ id: key.slice(ENTRY_PREFIX.length), text });
+  }
+  return entries.concat(added.sort((a, b) => a.id.localeCompare(b.id)));
 }
 
-export function saveFeedback(storage: Storage, entries: string[]) {
-  storage.setItem(STORAGE_KEY, JSON.stringify(entries));
+export function addFeedback(storage: Storage, text: string) {
+  const last = loadFeedback(storage).at(-1)?.id;
+  const sequence = last?.startsWith("note-") ? Number(last.split("-")[1]) + 1 : 1;
+  const id = `note-${String(sequence).padStart(16, "0")}-${crypto.randomUUID()}`;
+  storage.setItem(ENTRY_PREFIX + id, text);
 }
 
-export function formatFeedback(entries: string[]) {
-  return entries.map((text, index) => `${index + 1}. ${text}`).join("\n\n");
+export function removeFeedback(storage: Storage, id: string) {
+  if (id.startsWith("legacy-")) storage.setItem(ENTRY_PREFIX + id, "");
+  else storage.removeItem(ENTRY_PREFIX + id);
+}
+
+export function formatFeedback(entries: FeedbackEntry[]) {
+  return entries.map(({ text }, index) => `${index + 1}. ${text}`).join("\n\n");
 }

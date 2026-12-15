@@ -1,10 +1,10 @@
-import { createSignal, For, Show } from "solid-js";
-import { formatFeedback, loadFeedback, saveFeedback } from "../feedback";
+import { createSignal, For, onCleanup, Show } from "solid-js";
+import { addFeedback, formatFeedback, isFeedbackKey, loadFeedback, removeFeedback } from "../feedback";
 
 export function FeedbackPanel() {
   const [draft, setDraft] = createSignal("");
   const [message, setMessage] = createSignal("");
-  let initial: string[];
+  let initial: ReturnType<typeof loadFeedback>;
   try {
     initial = loadFeedback(localStorage);
   } catch (error) {
@@ -12,11 +12,25 @@ export function FeedbackPanel() {
   }
   const [entries, setEntries] = createSignal(initial);
 
-  function save(next: string[]) {
+  function refresh() {
     try {
-      saveFeedback(localStorage, next);
-      setEntries(next);
+      setEntries(loadFeedback(localStorage));
+    } catch (error) {
+      setMessage(`無法讀取問題清單：${String(error)}`);
+    }
+  }
+
+  function onStorage(event: StorageEvent) {
+    if (event.storageArea === localStorage && isFeedbackKey(event.key)) refresh();
+  }
+  window.addEventListener("storage", onStorage);
+  onCleanup(() => window.removeEventListener("storage", onStorage));
+
+  function save(change: () => void) {
+    try {
+      change();
       setMessage("");
+      refresh();
       return true;
     } catch (error) {
       setMessage(`儲存失敗：${String(error)}`);
@@ -26,7 +40,7 @@ export function FeedbackPanel() {
 
   async function copyAll() {
     try {
-      await navigator.clipboard.writeText(formatFeedback(entries()));
+      await navigator.clipboard.writeText(formatFeedback(loadFeedback(localStorage)));
       setMessage("已複製全部問題");
     } catch (error) {
       setMessage(`複製失敗：${String(error)}`);
@@ -39,17 +53,17 @@ export function FeedbackPanel() {
       <form onSubmit={(event) => {
         event.preventDefault();
         const text = draft().trim();
-        if (text && save([...entries(), text])) setDraft("");
+        if (text && save(() => addFeedback(localStorage, text))) setDraft("");
       }}>
         <label>問題描述<textarea value={draft()} onInput={(event) => setDraft(event.currentTarget.value)} /></label>
         <button class="btn" type="submit" disabled={!draft().trim()}>加入清單</button>
       </form>
       <ol>
         <For each={entries()}>
-          {(text, index) => <li>
-            <span style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{text}</span>
+          {(entry, index) => <li>
+            <span style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{entry.text}</span>
             <button class="btn quiet" type="button" aria-label={`移除第 ${index() + 1} 項問題`}
-              onClick={() => save(entries().filter((_, i) => i !== index()))}>移除</button>
+              onClick={() => save(() => removeFeedback(localStorage, entry.id))}>移除</button>
           </li>}
         </For>
       </ol>
