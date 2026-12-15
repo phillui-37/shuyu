@@ -61,7 +61,7 @@ fn scenario(adapter: &dyn ProgressSyncAdapter) {
     let b_work = b.list_works().unwrap()[0].work_id.clone();
     a.set_work_status(&a_work, WorkStatus::Reading).unwrap();
     b.set_work_status(&b_work, WorkStatus::Read).unwrap();
-    b.set_shelf_tags(&b_work, reader_core::types::ShelfTagScope::Volume, &["local".into()]).unwrap();
+    b.set_shelf_tags(&b_work, reader_core::types::ShelfTagScope::Volume, &["local".into()], &[]).unwrap();
     a.bind_dav_source("shared", "dav-private-identifier", "shelf/book.pdf").unwrap();
     a.save_local_position("shared", position(10), None).unwrap();
     let public = a.save_dav_account(DavAccountInput {
@@ -852,17 +852,52 @@ fn remote_merge_preserves_local_volume_tags_without_a_work_alias() {
     sync(&a, &adapter);
     sync(&b, &adapter);
 
-    b.set_shelf_tags(&x, Volume, &["shared".into(), "from x".into()]).unwrap();
-    b.set_shelf_tags(&y, Volume, &["on y".into(), "shared".into()]).unwrap();
+    b.set_shelf_tags(&x, Volume, &["shared".into(), "from x".into()], &[]).unwrap();
+    b.set_shelf_tags(&y, Volume, &["on y".into(), "shared".into()], &[]).unwrap();
     import(&mut a, "x", 'a', Some(y.clone()));
     sync(&a, &adapter);
     sync(&b, &adapter);
 
+    let original_form = ["on y".into(), "shared".into()];
+    assert!(matches!(b.set_shelf_tags(&y, Volume, &original_form, &original_form),
+        Err(CoreError::ShelfTagsChanged)));
     assert!(b.get_work(&x).unwrap().is_none());
     assert_eq!(b.get_source("x").unwrap().unwrap().work_id, y);
     assert_eq!(b.get_work(&y).unwrap().unwrap().volume_tags, ["on y", "shared", "from x"]);
     sync(&a, &adapter);
     assert!(a.get_work(&y).unwrap().unwrap().volume_tags.is_empty());
+}
+
+#[test]
+fn resolving_remote_work_deletion_after_restart_transfers_volume_tags() {
+    use reader_core::types::ShelfTagScope::Volume;
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:conflict", tmp.path().join("sync"));
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let path = tmp.path().join("b.db");
+    let mut b = ReaderStore::open(&path, None).unwrap();
+    import(&mut a, "x", 'a', None);
+    import(&mut a, "y", 'b', None);
+    let x = a.get_source("x").unwrap().unwrap().work_id;
+    let y = a.get_source("y").unwrap().unwrap().work_id;
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+
+    b.set_shelf_tags(&x, Volume, &["from x".into()], &[]).unwrap();
+    b.set_work_status(&x, WorkStatus::Read).unwrap();
+    import(&mut a, "x", 'a', Some(y.clone()));
+    sync(&a, &adapter);
+    let result = sync_with_adapter(&b, &adapter, "b").unwrap();
+    let conflict = result.conflicts.iter().find(|c| c.entity_key == x && c.field == "entity").unwrap();
+    assert_eq!(b.get_source("x").unwrap().unwrap().work_id, y);
+    assert!(b.get_work(&y).unwrap().unwrap().volume_tags.is_empty());
+    drop(b);
+
+    let b = ReaderStore::open(&path, None).unwrap();
+    resolve_sync_conflict(&b, adapter.target_id(), &conflict.conflict_id,
+        &conflict.revision, ConflictChoice::Remote).unwrap();
+    assert!(b.get_work(&x).unwrap().is_none());
+    assert_eq!(b.get_work(&y).unwrap().unwrap().volume_tags, ["from x"]);
 }
 
 #[test]
@@ -878,7 +913,7 @@ fn remote_source_moves_do_not_copy_tags_from_a_retained_or_split_work() {
     import(&mut a, "third", 'c', Some(original.clone()));
     sync(&a, &adapter);
     sync(&b, &adapter);
-    b.set_shelf_tags(&original, Volume, &["local".into()]).unwrap();
+    b.set_shelf_tags(&original, Volume, &["local".into()], &[]).unwrap();
 
     a.detach_source("first").unwrap();
     sync(&a, &adapter);

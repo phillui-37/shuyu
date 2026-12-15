@@ -129,6 +129,11 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
             local_json TEXT NOT NULL, remote_json TEXT NOT NULL, revision TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS conflict_tag_destinations (
+            conflict_id TEXT NOT NULL REFERENCES sync_conflicts(conflict_id) ON DELETE CASCADE,
+            destination TEXT NOT NULL,
+            PRIMARY KEY (conflict_id, destination)
+        );
         CREATE TABLE IF NOT EXISTS sync_aliases (
             target_id TEXT NOT NULL, kind TEXT NOT NULL, alias_id TEXT NOT NULL,
             canonical_id TEXT NOT NULL, PRIMARY KEY (target_id, kind, alias_id)

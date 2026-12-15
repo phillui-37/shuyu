@@ -91,7 +91,7 @@ interface CommandMap {
   upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
   restore_external_position: { args: { sourceId: string }; result: RestoreOutcome };
   set_work_status: { args: { workId: string; status: WorkStatus }; result: WorkSummary[] };
-  set_shelf_tags: { args: { workId: string; scope: ShelfTagScope; tags: string[] }; result: WorkSummary[] };
+  set_shelf_tags: { args: { workId: string; scope: ShelfTagScope; tags: string[]; expectedTags: string[] }; result: WorkSummary[] };
   update_work_details: { args: WorkDetailsInput; result: WorkSummary[] };
   detach_source: { args: { sourceId: string }; result: WorkSummary[] };
   save_stage1_check: {
@@ -206,8 +206,8 @@ export const ipc = {
     call("upsert_source_and_position", { input, davBinding }),
   restoreExternalPosition: (sourceId: string) => call("restore_external_position", { sourceId }),
   setWorkStatus: (workId: string, status: WorkStatus) => call("set_work_status", { workId, status }),
-  setShelfTags: (workId: string, scope: ShelfTagScope, tags: string[]) =>
-    call("set_shelf_tags", { workId, scope, tags }),
+  setShelfTags: (workId: string, scope: ShelfTagScope, tags: string[], expectedTags: string[]) =>
+    call("set_shelf_tags", { workId, scope, tags, expectedTags }),
   updateWorkDetails: (input: WorkDetailsInput) => call("update_work_details", input),
   detachSource: (sourceId: string) => call("detach_source", { sourceId }),
   saveStage1Check: (

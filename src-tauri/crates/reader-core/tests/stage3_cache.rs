@@ -1043,8 +1043,8 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
     assert_eq!(mat_a.source_id, src_a.source_id);
     assert_eq!(mat_a.dav_etag, None);
     use reader_core::types::ShelfTagScope::Volume;
-    store.set_shelf_tags(&src_a.work_id, Volume, &["A".into()]).unwrap();
-    store.set_shelf_tags(&src_b.work_id, Volume, &["A".into(), "B".into()]).unwrap();
+    store.set_shelf_tags(&src_a.work_id, Volume, &["A".into()], &[]).unwrap();
+    store.set_shelf_tags(&src_b.work_id, Volume, &["A".into(), "B".into()], &[]).unwrap();
 
     // Materializing placeholder B with the identical file_hash deduplicates into A,
     // removes B's redundant work/edition/source (including any existing managed cover on B's work),

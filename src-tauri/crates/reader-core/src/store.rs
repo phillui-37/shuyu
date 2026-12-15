@@ -1563,6 +1563,7 @@ impl ReaderStore {
         work_id: &str,
         scope: ShelfTagScope,
         tags: &[String],
+        expected_tags: &[String],
     ) -> Result<Vec<WorkSummary>, CoreError> {
         let tx = self.conn.transaction()?;
         let series: Option<String> = tx.query_row(
@@ -1570,20 +1571,27 @@ impl ReaderStore {
             [work_id],
             |row| row.get(0),
         ).optional()?.ok_or_else(|| CoreError::NotFound(format!("work '{work_id}'")))?;
-        let (key, delete, insert) = match scope {
+        let (key, select, delete, insert) = match scope {
             ShelfTagScope::Series(expected) => (
                 series.as_deref().map(trim_series_name)
                     .filter(|s| !s.is_empty() && *s == trim_series_name(&expected))
                     .ok_or_else(|| CoreError::NotFound("series".into()))?,
+                "SELECT tag FROM series_tags WHERE series_name = ?1 ORDER BY rowid",
                 "DELETE FROM series_tags WHERE series_name = ?1",
                 "INSERT OR IGNORE INTO series_tags(series_name, tag) VALUES (?1, ?2)",
             ),
             ShelfTagScope::Volume => (
                 work_id,
+                "SELECT tag FROM work_tags WHERE work_id = ?1 ORDER BY rowid",
                 "DELETE FROM work_tags WHERE work_id = ?1",
                 "INSERT OR IGNORE INTO work_tags(work_id, tag) VALUES (?1, ?2)",
             ),
         };
+        let current = tx.prepare(select)?.query_map([key], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if current != expected_tags {
+            return Err(CoreError::ShelfTagsChanged);
+        }
         tx.execute(delete, [key])?;
         for tag in tags.iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()) {
             tx.execute(insert, params![key, tag])?;

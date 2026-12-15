@@ -691,15 +691,23 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       const work = findWork(args.workId);
       if (!work) throw new Error("找不到作品");
       const tags = normalizeShelfTags(args.tags);
+      const current = args.scope === "volume" ? work.volumeTags : work.seriesTags;
+      const checkExpected = () => {
+        if (JSON.stringify(current ?? []) !== JSON.stringify(args.expectedTags)) {
+          throw new Error("標籤已變更，請重新開啟編輯器。");
+        }
+      };
       if (typeof args.scope?.series === "string") {
         const name = work.seriesName?.trim();
         if (!name || name !== args.scope.series.trim()) throw new Error("找不到系列");
+        checkExpected();
         if (tags.length) seriesTags.set(name, tags);
         else seriesTags.delete(name);
         for (const member of state.works) {
           if (member.seriesName?.trim() === name) member.seriesTags = seriesTags.get(name);
         }
       } else if (args.scope === "volume") {
+        checkExpected();
         work.volumeTags = tags.length ? tags : undefined;
       } else {
         throw new Error("無效的標籤範圍");

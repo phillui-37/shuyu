@@ -58,6 +58,9 @@ pub enum CoreError {
     #[error("Entity not found: {0}")]
     NotFound(String),
 
+    #[error("標籤已變更，請重新開啟編輯器。")]
+    ShelfTagsChanged,
+
     #[error("Work title must not be blank")]
     BlankWorkTitle,
 

@@ -84,8 +84,11 @@ pub(super) fn capture(store: &ReaderStore) -> Result<SyncSnapshot, CoreError> {
     Ok(snapshot)
 }
 
+pub(super) type TagDestinations = BTreeMap<String, BTreeSet<String>>;
+
 pub(super) fn apply(
     tx: &Transaction<'_>, before: &SyncSnapshot, after: &SyncSnapshot, aliases: &[SyncAlias],
+    tag_destinations: &mut TagDestinations,
 ) -> Result<Vec<String>, CoreError> {
     let now = now_utc_iso();
     let mut changed_activity = BTreeSet::new();
@@ -114,12 +117,11 @@ pub(super) fn apply(
         )?;
     }
     // Existing source IDs can move between works without producing a work alias.
-    let mut tag_destinations = BTreeMap::<&str, BTreeSet<&str>>::new();
     for alias in aliases.iter().filter(|alias| alias.kind == "work"
         && before.works.contains_key(&alias.alias_id)
         && after.works.get(&alias.canonical_id).is_some_and(|work| !work.deleted))
     {
-        tag_destinations.entry(&alias.alias_id).or_default().insert(&alias.canonical_id);
+        tag_destinations.entry(alias.alias_id.clone()).or_default().insert(alias.canonical_id.clone());
     }
     for (id, edition) in &after.editions {
         if edition.deleted || before.editions.get(id) == Some(edition) { continue; }
@@ -137,7 +139,7 @@ pub(super) fn apply(
         if let Some(old) = before.sources.get(id).filter(|old| old.work_id != source.work_id) {
             changed_activity.insert(old.work_id.as_str());
             changed_activity.insert(source.work_id.as_str());
-            tag_destinations.entry(&old.work_id).or_default().insert(&source.work_id);
+            tag_destinations.entry(old.work_id.clone()).or_default().insert(source.work_id.clone());
         }
         let old_id = if before.sources.contains_key(id) {
             id.as_str()
@@ -244,6 +246,7 @@ pub(super) fn apply(
         if let Some(target) = tag_destinations.get(id.as_str())
             .filter(|targets| targets.len() == 1)
             .and_then(|targets| targets.first())
+            .filter(|target| after.works.get(*target).is_some_and(|work| !work.deleted))
         {
             merge_work_tags_tx(tx, id, target)?;
         }

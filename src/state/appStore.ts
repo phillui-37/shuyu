@@ -1437,7 +1437,7 @@ export function createAppStore(): AppStoreValue {
           workId: work.workId,
           scope,
           title: scope === "volume" ? work.title : scope.series,
-          tags: (scope === "volume" ? work.volumeTags : work.seriesTags) ?? [],
+          tags: [...((scope === "volume" ? work.volumeTags : work.seriesTags) ?? [])],
         };
       });
     },

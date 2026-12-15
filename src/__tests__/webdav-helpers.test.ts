@@ -198,7 +198,7 @@ test("mock batchImport decodes percent-encoded extensions, skips unsupported fil
     .flatMap((w) => w.editions.flatMap((e) => e.sources))
     .find((s) => s.davAccountId === accountId && s.davHref === "coastal-night-train.epub");
   assert.ok(mismatchSrc);
-  await ipc.setShelfTags(mismatchSrc.workId, "volume", ["待讀"]);
+  await ipc.setShelfTags(mismatchSrc.workId, "volume", ["待讀"], []);
   const blocked = await ipc.cacheWebdavBook({
     accountId,
     href: "coastal-night-train.epub",

@@ -6,7 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::merge::{merge_with_conflicts, remap, source_binding};
-use super::projection::{apply, capture};
+use super::projection::{apply, capture, TagDestinations};
 use super::{
     digest, merge_snapshots, ConflictChoice, ExpectedRevision, ProgressSyncAdapter, SyncAlias,
     SyncConflictRecord, SyncOutcome, SyncSnapshot, SyncStateSummary, UpgradeMigrationOutcome,
@@ -127,6 +127,19 @@ fn describe_conflicts(
     }
 }
 
+fn pending_tag_destinations(tx: &Transaction<'_>, target: &str) -> Result<TagDestinations, CoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT c.entity_key, d.destination FROM sync_conflicts c
+         JOIN conflict_tag_destinations d USING(conflict_id) WHERE c.target_id=?1",
+    )?;
+    let mut destinations = TagDestinations::new();
+    let mut rows = stmt.query([target])?;
+    while let Some(row) = rows.next()? {
+        destinations.entry(row.get(0)?).or_default().insert(row.get(1)?);
+    }
+    Ok(destinations)
+}
+
 fn commit(
     store: &ReaderStore, target: &str, captured: &SyncSnapshot, merged: &SyncSnapshot,
     baseline: BaselineUpdate<'_>, mut conflicts: Vec<SyncConflictRecord>, mappings: &[SyncAlias],
@@ -147,7 +160,8 @@ fn commit(
         BaselineUpdate::Published(revision) | BaselineUpdate::Observed { revision, .. } => revision,
     };
     describe_conflicts(&mut pending.conflicts, target, revision, &aligned_current);
-    let deleted_covers = apply(&tx, &current, &pending.snapshot, &mappings)?;
+    let mut destinations = pending_tag_destinations(&tx, target)?;
+    let deleted_covers = apply(&tx, &current, &pending.snapshot, &mappings, &mut destinations)?;
     save_aliases(&tx, target, &mappings)?;
     match baseline {
         BaselineUpdate::Published(_) => {
@@ -202,6 +216,14 @@ fn commit(
                 serde_json::to_string(&conflict.local)?, serde_json::to_string(&conflict.remote)?,
                 conflict.revision, conflict.created_at],
         )?;
+        if conflict.entity_kind == "work" && conflict.field == "entity" && conflict.remote.is_null() {
+            if let Some(targets) = destinations.get(&conflict.entity_key) {
+                for destination in targets {
+                    tx.execute("INSERT INTO conflict_tag_destinations VALUES (?1, ?2)",
+                        params![conflict.conflict_id, destination])?;
+                }
+            }
+        }
     }
     tx.commit()?;
     for cover_path in deleted_covers {
@@ -562,7 +584,8 @@ pub fn resolve_sync_conflict(
     let mut deleted_covers = Vec::new();
     if choice == ConflictChoice::Remote {
         set_conflict_value(&mut after, &conflict, &conflict.remote)?;
-        deleted_covers = apply(&tx, &before, &after, &[])?;
+        let mut destinations = pending_tag_destinations(&tx, target_id)?;
+        deleted_covers = apply(&tx, &before, &after, &[], &mut destinations)?;
     }
     save_baseline(&tx, target_id, &remote_revision, &previous)?;
     tx.execute("DELETE FROM sync_conflicts WHERE conflict_id=?1", [conflict_id])?;

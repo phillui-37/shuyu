@@ -461,10 +461,11 @@ pub fn set_shelf_tags(
     work_id: String,
     scope: ShelfTagScope,
     tags: Vec<String>,
+    expected_tags: Vec<String>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<Vec<WorkSummary>, String> {
     let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
-    store.set_shelf_tags(&work_id, scope, &tags).map_err(|e| e.to_string())
+    store.set_shelf_tags(&work_id, scope, &tags, &expected_tags).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
