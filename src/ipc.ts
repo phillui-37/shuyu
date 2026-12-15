@@ -92,6 +92,7 @@ interface CommandMap {
   restore_external_position: { args: { sourceId: string }; result: RestoreOutcome };
   set_work_status: { args: { workId: string; status: WorkStatus }; result: WorkSummary[] };
   set_shelf_tags: { args: { workId: string; scope: ShelfTagScope; tags: string[] }; result: WorkSummary[] };
+  rename_series: { args: { seriesId: string; name: string }; result: WorkSummary[] };
   update_work_details: { args: WorkDetailsInput; result: WorkSummary[] };
   detach_source: { args: { sourceId: string }; result: WorkSummary[] };
   save_stage1_check: {
@@ -208,6 +209,8 @@ export const ipc = {
   setWorkStatus: (workId: string, status: WorkStatus) => call("set_work_status", { workId, status }),
   setShelfTags: (workId: string, scope: ShelfTagScope, tags: string[]) =>
     call("set_shelf_tags", { workId, scope, tags }),
+  renameSeries: (seriesId: string, name: string) =>
+    call("rename_series", { seriesId, name }),
   updateWorkDetails: (input: WorkDetailsInput) => call("update_work_details", input),
   detachSource: (sourceId: string) => call("detach_source", { sourceId }),
   saveStage1Check: (

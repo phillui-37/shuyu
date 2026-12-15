@@ -646,10 +646,10 @@ pub struct EditionSummary {
     pub sources: Vec<SourceRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShelfTagScope {
-    Series(String),
+    SeriesId(String),
     Volume,
 }
 
@@ -665,6 +665,8 @@ pub struct WorkSummary {
     pub last_read_source_id: Option<String>,
     #[serde(default)]
     pub last_read_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
     #[serde(default)]
     pub series_name: Option<String>,
     #[serde(default)]

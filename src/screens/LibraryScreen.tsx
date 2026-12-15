@@ -179,6 +179,87 @@ function WorkCard(props: { work: WorkSummary; onFilter: (tag: string) => void })
   );
 }
 
+function SeriesGroupHeader(props: {
+  seriesId: string | null;
+  seriesName: string;
+  count: number;
+  filtered: boolean;
+  representativeWork: WorkSummary;
+  onFilter: (tag: string) => void;
+}) {
+  const [, actions] = useContext(AppStoreContext);
+  const [renaming, setRenaming] = createSignal(false);
+  const [draftName, setDraftName] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [renameError, setRenameError] = createSignal("");
+
+  function startRename() {
+    setDraftName(props.seriesName);
+    setRenameError("");
+    setRenaming(true);
+  }
+
+  async function submitRename(event: SubmitEvent) {
+    event.preventDefault();
+    const sid = props.seriesId;
+    const clean = draftName().trim();
+    if (!sid || !clean || busy()) return;
+    setBusy(true);
+    setRenameError("");
+    try {
+      await actions.renameSeries(sid, clean);
+      setRenaming(false);
+    } catch (err) {
+      setRenameError(`系列改名失敗：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <header class="series-group-head">
+      <Show
+        when={renaming()}
+        fallback={
+          <div class="row-actions">
+            <h3 class="serif">{props.seriesName}</h3>
+            <span class="badge accent">{props.filtered ? "符合" : "系列"} · {props.count} 冊</span>
+            <Show when={props.seriesId}>
+              <button type="button" class="btn quiet" onClick={startRename}>改名</button>
+            </Show>
+          </div>
+        }
+      >
+        <form class="row-actions series-rename-form" onSubmit={(event) => void submitRename(event)}>
+          <input
+            type="text"
+            aria-label="新系列名稱"
+            disabled={busy()}
+            value={draftName()}
+            onInput={(event) => setDraftName(event.currentTarget.value)}
+          />
+          <button type="submit" class="btn primary" disabled={busy() || !draftName().trim()}>
+            {busy() ? "儲存中…" : "儲存"}
+          </button>
+          <button type="button" class="btn quiet" disabled={busy()} onClick={() => setRenaming(false)}>
+            取消
+          </button>
+          <Show when={renameError()}><p class="alert" role="alert">{renameError()}</p></Show>
+        </form>
+      </Show>
+      <Show when={props.seriesId}>
+        {(sid) => (
+          <ShelfTags
+            work={props.representativeWork}
+            scope={{ seriesId: sid() }}
+            onFilter={props.onFilter}
+          />
+        )}
+      </Show>
+    </header>
+  );
+}
+
 export function LibraryScreen() {
   const [state, actions] = useContext(AppStoreContext);
 
@@ -295,13 +376,14 @@ export function LibraryScreen() {
               >
                 {(seriesName) => (
                   <section class="series-group">
-                    <header class="series-group-head">
-                      <div class="row-actions">
-                        <h3 class="serif">{seriesName()}</h3>
-                        <span class="badge accent">{tag() ? "符合" : "系列"} · {group.works.length} 冊</span>
-                      </div>
-                      <ShelfTags work={group.works[0]!} scope={{ series: seriesName() }} onFilter={setTag} />
-                    </header>
+                    <SeriesGroupHeader
+                      seriesId={group.seriesId}
+                      seriesName={seriesName()}
+                      count={group.works.length}
+                      filtered={Boolean(tag())}
+                      representativeWork={group.works[0]!}
+                      onFilter={setTag}
+                    />
                     <For each={group.works}>
                       {(work) => <WorkCard work={work} onFilter={setTag} />}
                     </For>

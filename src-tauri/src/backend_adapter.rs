@@ -468,6 +468,16 @@ pub fn set_shelf_tags(
 }
 
 #[tauri::command]
+pub fn rename_series(
+    series_id: String,
+    name: String,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<WorkSummary>, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.rename_series(&series_id, &name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn set_work_status(
     work_id: String,
     status: WorkStatus,

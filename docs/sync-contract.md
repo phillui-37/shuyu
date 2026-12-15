@@ -31,6 +31,11 @@ Schema v2 (current default) extends v1 with optional global `readerSettings` (fo
 - During `sync_now`, after progress sync finishes, a best-effort sidecar thumbnail pass exchanges `<sync_parent>/thumbnails/index-v1.json` and immutable blobs `<sync_parent>/thumbnails/<sha256>.<ext>` (under the sync directory or WebDAV parent collection of `sync_href`).
 - `progress-v1.json` stays free of cover blobs. Blobs are uploaded with `If-None-Match: *` before updating `index-v1.json`, merged last-writer-wins with `sync_aliases` remapping and tombstone pruning, and SHA-256 verified before caching locally for bookshelf display (including offline and `contentMissing` works).
 
+## Sidecar shelf tags and series registry
+
+- Bookshelf series entities (`series_id`, `name`) and tag assignments (`series_id` or `work_id`, `tag_id`, with tombstone `deleted` flags) are stored locally in normalized SQLite tables (`series`, `tags`, `shelf_tag_links`) so series renames carry series-level tags automatically without rewriting tag links and tag names never contain whitespace.
+- During `sync_now`, after progress sync completes, a sidecar pass exchanges `<sync_parent>/shelf-tags/tags-v1.json` (`schemaVersion: 1`, CAS retries on both WebDAV and directory adapters) without modifying `progress-v1.json` compatibility. Work IDs are remapped via `sync_aliases`, tag IDs unify deterministically by name, and series, work-series memberships, and tag link additions/removals/clear-all merge last-writer-wins by `updatedAt`.
+
 ## Merge and conflict protocol
 
 The coordinator merges the last accepted baseline for the target, a captured local snapshot and the current remote revision. It reconciles trusted identities and aliases before comparing changes. Identical or one-sided changes merge automatically. Global `readerSettings` (v2+) merges last-write-wins by `updatedAt` without creating manual conflicts. Divergent edits to other fields produce a conflict with the base, local and remote values. A reading position is compared as a unit, including a deliberate backward jump. A source move that overlaps a position edit can become a single binding conflict.

@@ -17,6 +17,7 @@ pub mod manual_checks;
 mod merge;
 mod projection;
 pub mod directory;
+pub mod shelf_tags;
 pub mod thumbnails;
 pub mod webdav;
 
@@ -31,6 +32,12 @@ pub use manual_checks::{
     MANUAL_CHECKS_SUBDIR,
 };
 pub use merge::merge_snapshots;
+pub use shelf_tags::{
+    merge_shelf_tags, shelf_tags_webdav_href, sync_shelf_tags_with_adapter,
+    DirectoryShelfTagsSyncAdapter, ShelfTagsSnapshot, ShelfTagsSyncAdapter, ShelfTagsSyncOutcome,
+    SyncSeriesRecord, SyncTagLinkRecord, SyncTagRecord, SyncWorkSeriesRecord,
+    WebDavShelfTagsSyncAdapter, SHELF_TAGS_FILENAME, SHELF_TAGS_SUBDIR,
+};
 pub use thumbnails::{
     merge_thumbnail_indices, sync_thumbnails_with_adapter, thumbnails_webdav_blob_href,
     thumbnails_webdav_dir_href, thumbnails_webdav_index_href, DirectoryThumbnailSyncAdapter,

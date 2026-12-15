@@ -262,6 +262,8 @@ fn test_store_crud_and_invariants() {
     let mut expected = original.clone();
     expected.title = "Revised title".into();
     expected.author = "Revised author".into();
+    expected.series_id = updated[0].series_id.clone();
+    assert!(expected.series_id.is_some());
     expected.series_name = Some("Series".into());
     expected.volume_number = Some("2".into());
     expected.status = WorkStatus::Reading;
@@ -283,6 +285,7 @@ fn test_store_crud_and_invariants() {
         .update_work_details(work_id, "Revised title", " ", " ", " ", None)
         .unwrap();
     expected.author.clear();
+    expected.series_id = None;
     expected.series_name = None;
     expected.volume_number = None;
     assert_eq!(cleared, vec![expected]);
@@ -309,46 +312,89 @@ fn test_store_crud_and_invariants() {
 }
 
 #[test]
-fn shelf_tags_follow_the_series_name_and_the_individual_work() {
-    use ShelfTagScope::Volume;
+fn shelf_tags_follow_series_id_across_renames_and_split_spaces() {
+    use ShelfTagScope::{SeriesId, Volume};
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("shelf.db");
-    let mut store = ReaderStore::open(&path, None).unwrap();
+    let store = ReaderStore::open(&path, None).unwrap();
+    // Includes leading U+FEFF (BOM) and full-width spaces to verify consistent key normalization.
     rusqlite::Connection::open(&path).unwrap().execute_batch(
         "INSERT INTO works(work_id,title,series_name,created_at,updated_at) VALUES
-            ('a','First','　旅途 ',1,1), ('b','Second','旅途',2,2), ('c','Single',NULL,3,3);"
+            ('a','First','\u{feff}　旅途 ',1,1), ('b','Second','旅途',2,2), ('c','Single',NULL,3,3);"
     ).unwrap();
+    drop(store);
+    let mut store = ReaderStore::open(&path, None).unwrap();
 
     let before = store.list_works().unwrap();
     assert!(before.iter().all(|w| w.series_tags.is_empty() && w.volume_tags.is_empty()));
-    let series: ShelfTagScope = serde_json::from_value(serde_json::json!({"series": "旅途"})).unwrap();
-    store.set_shelf_tags("a", series.clone(), &[" 風景 ".into(), "".into(), "風景".into()]).unwrap();
-    let tagged = store.set_shelf_tags("b", Volume, &["重讀".into()]).unwrap();
+    let series_id = before
+        .iter()
+        .find(|w| w.work_id == "a")
+        .unwrap()
+        .series_id
+        .clone()
+        .expect("series_id backfilled on open");
+    assert_eq!(
+        before.iter().find(|w| w.work_id == "b").unwrap().series_id.as_deref(),
+        Some(series_id.as_str())
+    );
+    let series: ShelfTagScope =
+        serde_json::from_value(serde_json::json!({"seriesId": series_id})).unwrap();
+
+    // Spaces are forbidden inside tags and split into separate tags.
+    store
+        .set_shelf_tags("a", series.clone(), &[" 風景 sci fi ".into(), "".into(), "風景".into()])
+        .unwrap();
+    let tagged = store.set_shelf_tags("b", Volume, &["重讀 精選".into()]).unwrap();
     assert!(tagged.iter().map(|w| &w.work_id).eq(before.iter().map(|w| &w.work_id)));
     let first = tagged.iter().find(|w| w.work_id == "a").unwrap();
-    assert_eq!(first.series_tags, ["風景"]);
+    assert_eq!(first.series_tags, ["風景", "sci", "fi"]);
     assert!(first.volume_tags.is_empty());
     assert!(tagged.iter().find(|w| w.work_id == "c").unwrap().series_tags.is_empty());
     assert!(store.set_shelf_tags("c", series.clone(), &["無系列".into()]).is_err());
     assert!(store.set_shelf_tags("missing", Volume, &[]).is_err());
 
+    // Renaming the series keeps the same series_id and carries all series tags with zero tag rewrites.
+    let renamed = store.rename_series(&series_id, "旅途（文庫版）").unwrap();
+    for id in ["a", "b"] {
+        let w = renamed.iter().find(|w| w.work_id == id).unwrap();
+        assert_eq!(w.series_id.as_deref(), Some(series_id.as_str()));
+        assert_eq!(w.series_name.as_deref(), Some("旅途（文庫版）"));
+        assert_eq!(w.series_tags, ["風景", "sci", "fi"]);
+    }
+    assert!(matches!(
+        store.rename_series(&series_id, "  "),
+        Err(reader_core::CoreError::BlankSeriesName)
+    ));
+
     drop(store);
     let mut store = ReaderStore::open(&path, None).unwrap();
     let second = store.get_work("b").unwrap().unwrap();
     let payload = serde_json::to_value(second).unwrap();
-    assert_eq!(payload["seriesTags"], serde_json::json!(["風景"]));
-    assert_eq!(payload["volumeTags"], serde_json::json!(["重讀"]));
+    assert_eq!(payload["seriesTags"], serde_json::json!(["風景", "sci", "fi"]));
+    assert_eq!(payload["volumeTags"], serde_json::json!(["重讀", "精選"]));
+
+    // Moving b out of a 2-volume series to a new series keeps b's volume tags and leaves a's series tags.
     store.set_shelf_tags("b", series.clone(), &["旅行".into(), "散文".into()]).unwrap();
     store.update_work_details("b", "Second", "", "新系列", "2", None).unwrap();
     assert!(store.set_shelf_tags("b", series.clone(), &["stale".into()]).is_err());
-    store.update_work_details("c", "Single", "", "旅途", "3", None).unwrap();
-    assert_eq!(store.get_work("c").unwrap().unwrap().series_tags, ["旅行", "散文"]);
     let moved = store.get_work("b").unwrap().unwrap();
     assert!(moved.series_tags.is_empty());
-    assert_eq!(moved.volume_tags, ["重讀"]);
-    store.set_shelf_tags("b", Volume, &["已讀".into()]).unwrap();
-    assert_eq!(store.get_work("b").unwrap().unwrap().volume_tags, ["已讀"]);
+    assert_eq!(moved.volume_tags, ["重讀", "精選"]);
+    let new_sid = moved.series_id.clone().unwrap();
+    assert_ne!(new_sid, series_id);
+    // Tagging the 1-volume series then renaming it via update_work_details carries its tags in place.
+    store.set_shelf_tags("b", SeriesId(new_sid.clone()), &["單冊系列".into()]).unwrap();
+    store.update_work_details("b", "Second", "", "新系列改名", "2", None).unwrap();
+    let renamed_single = store.get_work("b").unwrap().unwrap();
+    assert_eq!(renamed_single.series_id.as_deref(), Some(new_sid.as_str()));
+    assert_eq!(renamed_single.series_tags, ["單冊系列"]);
+
+    // Adding c into the original series inherits its tags; clearing all removes tags cleanly.
+    store.update_work_details("c", "Single", "", "旅途（文庫版）", "3", None).unwrap();
+    assert_eq!(store.get_work("c").unwrap().unwrap().series_tags, ["旅行", "散文"]);
     store.set_shelf_tags("c", series, &[]).unwrap();
+    store.set_shelf_tags("b", SeriesId(new_sid), &[]).unwrap();
     let cleared = store.set_shelf_tags("b", Volume, &[" ".into()]).unwrap();
     assert!(cleared.iter().all(|w| w.series_tags.is_empty() && w.volume_tags.is_empty()));
 }

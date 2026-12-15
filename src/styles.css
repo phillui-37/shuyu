@@ -235,8 +235,12 @@ body:not([data-mode="reader"])::before {
 .shelf-filter, .shelf-tags, .series-group-head > * { min-width: 0; max-width: 100%; }
 .shelf-filter select { max-width: min(48vw, 18rem); }
 .shelf-tags { gap: 4px; margin-top: 4px; }
-.shelf-tags button { font-size: 13px; padding: 4px 8px; }
+.shelf-tags button { font-size: 13px; padding: 4px 10px; min-height: 34px; }
 .shelf-tag { background: var(--tint); color: var(--accent); max-width: 100%; overflow-wrap: anywhere; }
+.shelf-tag-editor { display: grid; gap: 12px; }
+.shelf-tag-suggestions { display: grid; gap: 6px; padding-top: 4px; border-top: 1px dashed var(--rule); }
+.series-rename-form { flex: 1 1 240px; }
+.series-rename-form input { flex: 1 1 160px; width: auto; }
 .edition { margin: 14px 0 0; color: var(--dim); font-size: 14px; display: flex; gap: 8px; align-items: center; }
 .edition::before { content: ""; width: 14px; border-top: 1px solid var(--rule); }
 .source { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; padding: 12px 0 12px 14px; border-bottom: 1px solid color-mix(in srgb, var(--rule) 55%, transparent); min-width: 0; }

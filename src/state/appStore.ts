@@ -176,6 +176,7 @@ export interface AppStoreActions {
   }) => Promise<void>;
   setWorkStatus: (workId: string, status: WorkStatus) => Promise<void>;
   updateWorkDetails: (input: WorkDetailsInput) => Promise<void>;
+  renameSeries: (seriesId: string, name: string) => Promise<void>;
   detachSource: (sourceId: string) => Promise<void>;
   saveSiteProfile: (rawJson: string) => Promise<void>;
   saveStage1Check: (
@@ -1262,6 +1263,15 @@ export function createAppStore(): AppStoreValue {
       });
     },
 
+    async renameSeries(seriesId: string, name: string) {
+      const clean = name.trim();
+      const works = await ipc.renameSeries(seriesId, clean);
+      setState((draft) => {
+        draft.boot.works = works;
+        draft.notice = `✓ 已將系列改名為「${clean}」`;
+      });
+    },
+
     async detachSource(sourceId: string) {
       const works = await ipc.detachSource(sourceId);
       setState((draft) => {
@@ -1436,7 +1446,7 @@ export function createAppStore(): AppStoreValue {
           kind: "shelf-tags",
           workId: work.workId,
           scope,
-          title: scope === "volume" ? work.title : scope.series,
+          title: scope === "volume" ? work.title : (work.seriesName?.trim() || ""),
           tags: (scope === "volume" ? work.volumeTags : work.seriesTags) ?? [],
         };
       });

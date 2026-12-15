@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod stage3;
@@ -23,6 +24,17 @@ use crate::types::{
 };
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS series (
+    series_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS series_tombstones (
+    series_id TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS works (
     work_id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -30,24 +42,33 @@ CREATE TABLE IF NOT EXISTS works (
     status TEXT NOT NULL DEFAULT 'unread',
     last_read_source_id TEXT,
     last_read_at TEXT,
+    series_id TEXT REFERENCES series(series_id) ON DELETE SET NULL,
     series_name TEXT,
+    series_updated_at TEXT,
     volume_number TEXT,
     cover_path TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS work_tags (
-    work_id TEXT NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
-    tag TEXT NOT NULL,
-    PRIMARY KEY (work_id, tag)
+CREATE TABLE IF NOT EXISTS tags (
+    tag_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS series_tags (
-    series_name TEXT NOT NULL,
-    tag TEXT NOT NULL,
-    PRIMARY KEY (series_name, tag)
+CREATE TABLE IF NOT EXISTS shelf_tag_links (
+    link_key TEXT PRIMARY KEY,
+    series_id TEXT REFERENCES series(series_id) ON DELETE CASCADE,
+    work_id TEXT REFERENCES works(work_id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(tag_id) ON DELETE CASCADE,
+    updated_at TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    CHECK ((series_id IS NOT NULL AND work_id IS NULL) OR (series_id IS NULL AND work_id IS NOT NULL))
 );
+
+CREATE INDEX IF NOT EXISTS idx_shelf_tag_links_series ON shelf_tag_links(series_id);
+CREATE INDEX IF NOT EXISTS idx_shelf_tag_links_work ON shelf_tag_links(work_id);
 
 CREATE TABLE IF NOT EXISTS editions (
     edition_id TEXT PRIMARY KEY,
@@ -218,12 +239,15 @@ impl ReaderStore {
         if !had_page_turn_col {
             migrate_legacy_page_turn_direction(&conn)?;
         }
+        ensure_column(&conn, "works", "series_id", "TEXT REFERENCES series(series_id) ON DELETE SET NULL")?;
         ensure_column(&conn, "works", "series_name", "TEXT")?;
+        ensure_column(&conn, "works", "series_updated_at", "TEXT")?;
         ensure_column(&conn, "works", "volume_number", "TEXT")?;
         ensure_column(&conn, "works", "cover_path", "TEXT")?;
         ensure_column(&conn, "works", "cover_sha256", "TEXT")?;
         ensure_column(&conn, "works", "cover_mime", "TEXT")?;
         ensure_column(&conn, "works", "cover_updated_at", "TEXT")?;
+        migrate_series_and_shelf_tags(&mut conn)?;
         stage3::migrate(&mut conn)?;
         let tx = conn.transaction()?;
         tx.execute_batch(
@@ -1440,13 +1464,39 @@ impl ReaderStore {
                 });
         }
 
-        let mut work_tags = self.load_tags("SELECT work_id, tag FROM work_tags ORDER BY rowid")?;
-        let series_tags = self.load_tags("SELECT series_name, tag FROM series_tags ORDER BY rowid")?;
+        let mut work_tags = self.load_tags(
+            "SELECT l.work_id, t.name
+             FROM shelf_tag_links l
+             JOIN tags t ON t.tag_id = l.tag_id
+             WHERE l.deleted = 0 AND l.work_id IS NOT NULL
+             ORDER BY l.rowid",
+        )?;
+        let series_tags = self.load_tags(
+            "SELECT l.series_id, t.name
+             FROM shelf_tag_links l
+             JOIN tags t ON t.tag_id = l.tag_id
+             WHERE l.deleted = 0 AND l.series_id IS NOT NULL
+             ORDER BY l.rowid",
+        )?;
+        let mut series_id_by_name = HashMap::<String, String>::new();
+        {
+            let mut series_stmt = self.conn.prepare(
+                "SELECT series_id, name FROM series ORDER BY updated_at DESC, series_id ASC",
+            )?;
+            let mut rows = series_stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let sid: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                series_id_by_name.entry(trim_key(&name).to_string()).or_insert(sid);
+            }
+        }
         let mut work_stmt = self.conn.prepare(
-            "SELECT work_id, title, author, status, last_read_source_id, last_read_at,
-                    series_name, volume_number, cover_path, cover_sha256, cover_mime
-             FROM works
-             ORDER BY COALESCE(last_read_at, updated_at) DESC, created_at ASC, work_id ASC",
+            "SELECT w.work_id, w.title, w.author, w.status, w.last_read_source_id, w.last_read_at,
+                    w.series_id, COALESCE(s.name, w.series_name), w.volume_number,
+                    w.cover_path, w.cover_sha256, w.cover_mime
+             FROM works w
+             LEFT JOIN series s ON s.series_id = w.series_id
+             ORDER BY COALESCE(w.last_read_at, w.updated_at) DESC, w.created_at ASC, w.work_id ASC",
         )?;
         let work_rows = work_stmt.query_map([], |row| {
             Ok((
@@ -1461,6 +1511,7 @@ impl ReaderStore {
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?;
 
@@ -1473,6 +1524,7 @@ impl ReaderStore {
                 status_str,
                 last_read_source_id,
                 last_read_at,
+                series_id,
                 series_name,
                 volume_number,
                 cover_path,
@@ -1504,10 +1556,23 @@ impl ReaderStore {
                 })
             };
             let cover_sha256 = cover_sha256.filter(|value| is_valid_sha256_hex(value));
+            let normalized_series_name = series_name
+                .as_deref()
+                .map(trim_key)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned);
+            let resolved_series_id = series_id.or_else(|| {
+                normalized_series_name
+                    .as_deref()
+                    .and_then(|name| series_id_by_name.get(name).cloned())
+            });
             works.push(WorkSummary {
                 volume_tags: work_tags.remove(&work_id).unwrap_or_default(),
-                series_tags: series_name.as_deref()
-                    .and_then(|name| series_tags.get(name.trim())).cloned().unwrap_or_default(),
+                series_tags: resolved_series_id
+                    .as_deref()
+                    .and_then(|sid| series_tags.get(sid))
+                    .cloned()
+                    .unwrap_or_default(),
                 work_id,
                 title,
                 author,
@@ -1515,7 +1580,8 @@ impl ReaderStore {
                 editions,
                 last_read_source_id,
                 last_read_at,
-                series_name,
+                series_id: resolved_series_id,
+                series_name: normalized_series_name,
                 volume_number,
                 cover_data_url,
                 cover_url,
@@ -1534,27 +1600,97 @@ impl ReaderStore {
         volume_number: &str,
         status: Option<WorkStatus>,
     ) -> Result<Vec<WorkSummary>, CoreError> {
-        let title = title.trim();
+        let title = trim_key(title);
         if title.is_empty() {
             return Err(CoreError::BlankWorkTitle);
         }
-        let changed = self.conn.execute(
-            "UPDATE works SET title = ?1, author = ?2, series_name = NULLIF(?3, ''),
-             volume_number = NULLIF(?4, ''), status = COALESCE(?5, status), updated_at = ?6
-             WHERE work_id = ?7",
+        let now = now_utc_iso();
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        link_unlinked_work_series_tx(&tx, &now)?;
+        let changed = tx.execute(
+            "UPDATE works SET title = ?1, author = ?2,
+             volume_number = NULLIF(?3, ''), status = COALESCE(?4, status), updated_at = ?5
+             WHERE work_id = ?6",
             params![
                 title,
-                author.trim(),
-                series_name.trim(),
-                volume_number.trim(),
+                trim_key(author),
+                trim_key(volume_number),
                 status.map(WorkStatus::as_str),
-                now_utc_iso(),
+                now,
                 work_id,
             ],
         )?;
         if changed == 0 {
             return Err(CoreError::NotFound(format!("work '{work_id}'")));
         }
+        set_work_series_tx(&tx, work_id, series_name, &now)?;
+        tx.commit()?;
+        self.list_works()
+    }
+
+    pub fn rename_series(
+        &self,
+        series_id: &str,
+        new_name: &str,
+    ) -> Result<Vec<WorkSummary>, CoreError> {
+        let new_name = trim_key(new_name);
+        if new_name.is_empty() {
+            return Err(CoreError::BlankSeriesName);
+        }
+        let now = now_utc_iso();
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        link_unlinked_work_series_tx(&tx, &now)?;
+        let current_name: String = tx
+            .query_row(
+                "SELECT name FROM series WHERE series_id = ?1",
+                [series_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("series '{series_id}'")))?;
+        if trim_key(&current_name) == new_name {
+            tx.execute(
+                "UPDATE series SET name = ?1, updated_at = ?2 WHERE series_id = ?3",
+                params![new_name, now, series_id],
+            )?;
+            tx.execute(
+                "UPDATE works SET series_name = ?1 WHERE series_id = ?2",
+                params![new_name, series_id],
+            )?;
+            tx.commit()?;
+            return self.list_works();
+        }
+        let existing_target: Option<String> = tx
+            .query_row(
+                "SELECT series_id FROM series WHERE name = ?1 AND series_id <> ?2
+                 ORDER BY updated_at DESC, series_id ASC LIMIT 1",
+                params![new_name, series_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(target_sid) = existing_target {
+            merge_series_tags_tx(&tx, series_id, &target_sid, &now)?;
+            tx.execute(
+                "UPDATE works SET series_id = ?1, series_name = ?2, series_updated_at = ?3, updated_at = ?3
+                 WHERE series_id = ?4",
+                params![target_sid, new_name, now, series_id],
+            )?;
+            tx.execute("DELETE FROM series WHERE series_id = ?1", [series_id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO series_tombstones(series_id, updated_at) VALUES (?1, ?2)",
+                params![series_id, now],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE series SET name = ?1, updated_at = ?2 WHERE series_id = ?3",
+                params![new_name, now, series_id],
+            )?;
+            tx.execute(
+                "UPDATE works SET series_name = ?1, series_updated_at = ?2, updated_at = ?2 WHERE series_id = ?3",
+                params![new_name, now, series_id],
+            )?;
+        }
+        tx.commit()?;
         self.list_works()
     }
 
@@ -1564,28 +1700,104 @@ impl ReaderStore {
         scope: ShelfTagScope,
         tags: &[String],
     ) -> Result<Vec<WorkSummary>, CoreError> {
+        let now = now_utc_iso();
         let tx = self.conn.transaction()?;
-        let series: Option<String> = tx.query_row(
-            "SELECT series_name FROM works WHERE work_id = ?1",
-            [work_id],
-            |row| row.get(0),
-        ).optional()?.ok_or_else(|| CoreError::NotFound(format!("work '{work_id}'")))?;
-        let (key, delete, insert) = match scope {
-            ShelfTagScope::Series(expected) => (
-                series.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s == expected.trim())
-                    .ok_or_else(|| CoreError::NotFound("series".into()))?,
-                "DELETE FROM series_tags WHERE series_name = ?1",
-                "INSERT OR IGNORE INTO series_tags(series_name, tag) VALUES (?1, ?2)",
-            ),
-            ShelfTagScope::Volume => (
-                work_id,
-                "DELETE FROM work_tags WHERE work_id = ?1",
-                "INSERT OR IGNORE INTO work_tags(work_id, tag) VALUES (?1, ?2)",
-            ),
-        };
-        tx.execute(delete, [key])?;
-        for tag in tags.iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()) {
-            tx.execute(insert, params![key, tag])?;
+        link_unlinked_work_series_tx(&tx, &now)?;
+        let normalized_tags = normalize_shelf_tags(tags);
+        let mut desired_link_keys = HashSet::<String>::new();
+
+        match scope {
+            ShelfTagScope::SeriesId(ref target_series_id) => {
+                let series_id = trim_key(target_series_id);
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM series WHERE series_id = ?1)",
+                    [series_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(CoreError::NotFound(format!("series '{series_id}'")));
+                }
+                if !work_id.is_empty() {
+                    let work_series_id: Option<Option<String>> = tx
+                        .query_row(
+                            "SELECT series_id FROM works WHERE work_id = ?1",
+                            [work_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match work_series_id {
+                        None => return Err(CoreError::NotFound(format!("work '{work_id}'"))),
+                        Some(Some(ref current_sid)) if current_sid == series_id => {}
+                        _ => return Err(CoreError::NotFound(format!("series '{series_id}'"))),
+                    }
+                }
+                for tag_name in &normalized_tags {
+                    let tag_id = ensure_tag_tx(&tx, tag_name, &now)?;
+                    let link_key = tag_link_key(Some(series_id), None, &tag_id);
+                    desired_link_keys.insert(link_key.clone());
+                    tx.execute(
+                        "INSERT INTO shelf_tag_links(link_key, series_id, work_id, tag_id, updated_at, deleted)
+                         VALUES (?1, ?2, NULL, ?3, ?4, 0)
+                         ON CONFLICT(link_key) DO UPDATE SET
+                             updated_at = CASE WHEN deleted = 1 THEN excluded.updated_at ELSE updated_at END,
+                             deleted = 0",
+                        params![link_key, series_id, tag_id, now],
+                    )?;
+                }
+                let mut existing_stmt = tx.prepare(
+                    "SELECT link_key FROM shelf_tag_links WHERE series_id = ?1 AND deleted = 0",
+                )?;
+                let existing_keys: Vec<String> = existing_stmt
+                    .query_map([series_id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(existing_stmt);
+                for key in existing_keys {
+                    if !desired_link_keys.contains(&key) {
+                        tx.execute(
+                            "UPDATE shelf_tag_links SET deleted = 1, updated_at = ?1 WHERE link_key = ?2",
+                            params![now, key],
+                        )?;
+                    }
+                }
+            }
+            ShelfTagScope::Volume => {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM works WHERE work_id = ?1)",
+                    [work_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(CoreError::NotFound(format!("work '{work_id}'")));
+                }
+                for tag_name in &normalized_tags {
+                    let tag_id = ensure_tag_tx(&tx, tag_name, &now)?;
+                    let link_key = tag_link_key(None, Some(work_id), &tag_id);
+                    desired_link_keys.insert(link_key.clone());
+                    tx.execute(
+                        "INSERT INTO shelf_tag_links(link_key, series_id, work_id, tag_id, updated_at, deleted)
+                         VALUES (?1, NULL, ?2, ?3, ?4, 0)
+                         ON CONFLICT(link_key) DO UPDATE SET
+                             updated_at = CASE WHEN deleted = 1 THEN excluded.updated_at ELSE updated_at END,
+                             deleted = 0",
+                        params![link_key, work_id, tag_id, now],
+                    )?;
+                }
+                let mut existing_stmt = tx.prepare(
+                    "SELECT link_key FROM shelf_tag_links WHERE work_id = ?1 AND deleted = 0",
+                )?;
+                let existing_keys: Vec<String> = existing_stmt
+                    .query_map([work_id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(existing_stmt);
+                for key in existing_keys {
+                    if !desired_link_keys.contains(&key) {
+                        tx.execute(
+                            "UPDATE shelf_tag_links SET deleted = 1, updated_at = ?1 WHERE link_key = ?2",
+                            params![now, key],
+                        )?;
+                    }
+                }
+            }
         }
         tx.commit()?;
         self.list_works()
@@ -1879,15 +2091,31 @@ impl ReaderStore {
             recompute_work_last_read_tx(&tx, &final_work_id, Some(&source_id), &now)?;
         }
 
+        if let Some(series_raw) = input
+            .series_name
+            .as_deref()
+            .map(trim_key)
+            .filter(|value| !value.is_empty())
+        {
+            let current_series: Option<String> = tx
+                .query_row(
+                    "SELECT series_id FROM works WHERE work_id = ?1",
+                    [&final_work_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if current_series.is_none() {
+                set_work_series_tx(&tx, &final_work_id, series_raw, &now)?;
+            }
+        }
         tx.execute(
             "UPDATE works SET
-                series_name = COALESCE(?1, series_name),
-                volume_number = COALESCE(?2, volume_number),
-                updated_at = ?3
-             WHERE work_id = ?4",
+                volume_number = COALESCE(?1, volume_number),
+                updated_at = ?2
+             WHERE work_id = ?3",
             params![
-                input.series_name.as_deref().filter(|value| !value.trim().is_empty()),
-                input.volume_number.as_deref().filter(|value| !value.trim().is_empty()),
+                input.volume_number.as_deref().map(trim_key).filter(|value| !value.is_empty()),
                 now,
                 final_work_id,
             ],
@@ -2339,8 +2567,21 @@ impl ReaderStore {
                  author=CASE WHEN trim(author)='' THEN ?3 ELSE author END, updated_at=?4 WHERE work_id=?5",
                 params![current_source.title, title, author, now, current_source.work_id],
             )?;
-            if let Some(name) = inspection.series_name.as_deref().filter(|value| !value.trim().is_empty()) {
-                tx.execute("UPDATE works SET series_name=?1 WHERE work_id=?2 AND (series_name IS NULL OR trim(series_name)='')", params![name, current_source.work_id])?;
+            if let Some(name) = inspection
+                .series_name
+                .as_deref()
+                .map(trim_key)
+                .filter(|value| !value.is_empty())
+            {
+                let has_series: bool = tx.query_row(
+                    "SELECT (series_id IS NOT NULL) OR (series_name IS NOT NULL AND trim(series_name) <> '')
+                     FROM works WHERE work_id = ?1",
+                    [&current_source.work_id],
+                    |row| row.get(0),
+                )?;
+                if !has_series {
+                    set_work_series_tx(&tx, &current_source.work_id, name, &now)?;
+                }
             }
             if let Some(volume) = inspection.volume_number.as_deref().filter(|value| !value.trim().is_empty()) {
                 tx.execute("UPDATE works SET volume_number=?1 WHERE work_id=?2 AND (volume_number IS NULL OR trim(volume_number)='')", params![volume, current_source.work_id])?;
@@ -2992,12 +3233,374 @@ fn resolve_or_create_edition_tx(
     Ok(edition_id)
 }
 
-pub(crate) fn merge_work_tags_tx(tx: &Transaction<'_>, from: &str, to: &str) -> Result<(), CoreError> {
-    tx.execute(
-        "INSERT OR IGNORE INTO work_tags(work_id, tag)
-         SELECT ?1, tag FROM work_tags WHERE work_id = ?2 ORDER BY rowid",
-        params![to, from],
+pub(crate) fn trim_key(raw: &str) -> &str {
+    // Match ECMAScript String.prototype.trim(): includes U+FEFF, excludes U+0085.
+    raw.trim_matches(|ch: char| ch == '\u{FEFF}' || (ch != '\u{0085}' && ch.is_whitespace()))
+}
+
+pub(crate) fn normalize_shelf_tags(raw_tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::<String>::new();
+    let mut out = Vec::new();
+    for raw in raw_tags {
+        for part in raw.split(|ch: char| {
+            ch.is_whitespace() || ch == '\u{FEFF}' || matches!(ch, ',' | '，' | '、')
+        }) {
+            if !part.is_empty() && seen.insert(part.to_string()) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn sha256_hex_prefix(namespace: &str, value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for byte in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub(crate) fn deterministic_series_id(name: &str) -> String {
+    format!("series-{}", sha256_hex_prefix("shuyu-series-v1:", trim_key(name)))
+}
+
+pub(crate) fn deterministic_tag_id(name: &str) -> String {
+    format!("tag-{}", sha256_hex_prefix("shuyu-tag-v1:", trim_key(name)))
+}
+
+pub(crate) fn tag_link_key(series_id: Option<&str>, work_id: Option<&str>, tag_id: &str) -> String {
+    match (series_id, work_id) {
+        (Some(sid), None) => format!("s:{sid}:{tag_id}"),
+        (None, Some(wid)) => format!("w:{wid}:{tag_id}"),
+        _ => unreachable!("shelf tag link must target either series_id or work_id"),
+    }
+}
+
+pub(crate) fn resolve_or_create_series_tx(
+    tx: &Transaction<'_>,
+    raw_name: &str,
+    now: &str,
+) -> Result<Option<(String, String)>, CoreError> {
+    let name = trim_key(raw_name);
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if let Some(existing) = tx
+        .query_row(
+            "SELECT series_id FROM series WHERE name = ?1 ORDER BY updated_at DESC, series_id ASC LIMIT 1",
+            [name],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some((existing, name.to_string())));
+    }
+    let candidate = deterministic_series_id(name);
+    let collision: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM series WHERE series_id = ?1)
+             OR EXISTS(SELECT 1 FROM series_tombstones WHERE series_id = ?1)",
+        [&candidate],
+        |row| row.get(0),
     )?;
+    let series_id = if collision {
+        format!("series-{}", Uuid::new_v4().simple())
+    } else {
+        candidate
+    };
+    tx.execute(
+        "INSERT INTO series(series_id, name, updated_at) VALUES (?1, ?2, ?3)",
+        params![series_id, name, now],
+    )?;
+    tx.execute("DELETE FROM series_tombstones WHERE series_id = ?1", [&series_id])?;
+    Ok(Some((series_id, name.to_string())))
+}
+
+pub(crate) fn ensure_tag_tx(
+    tx: &Transaction<'_>,
+    name: &str,
+    now: &str,
+) -> Result<String, CoreError> {
+    if let Some(existing) = tx
+        .query_row("SELECT tag_id FROM tags WHERE name = ?1", [name], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        return Ok(existing);
+    }
+    let candidate = deterministic_tag_id(name);
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tags WHERE tag_id = ?1)",
+        [&candidate],
+        |row| row.get(0),
+    )?;
+    let tag_id = if taken {
+        format!("tag-{}", Uuid::new_v4().simple())
+    } else {
+        candidate
+    };
+    tx.execute(
+        "INSERT INTO tags(tag_id, name, updated_at) VALUES (?1, ?2, ?3)",
+        params![tag_id, name, now],
+    )?;
+    Ok(tag_id)
+}
+
+pub(crate) fn link_unlinked_work_series_tx(
+    tx: &Transaction<'_>,
+    now: &str,
+) -> Result<(), CoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT work_id, series_name FROM works WHERE series_id IS NULL AND series_name IS NOT NULL",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    for (work_id, raw_name) in rows {
+        if let Some((series_id, norm_name)) = resolve_or_create_series_tx(tx, &raw_name, now)? {
+            tx.execute(
+                "UPDATE works
+                 SET series_id = ?1, series_name = ?2, series_updated_at = COALESCE(series_updated_at, updated_at)
+                 WHERE work_id = ?3",
+                params![series_id, norm_name, work_id],
+            )?;
+        } else {
+            tx.execute("UPDATE works SET series_name = NULL WHERE work_id = ?1", [work_id])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prune_empty_series_tx(
+    tx: &Transaction<'_>,
+    series_id: &str,
+    now: &str,
+) -> Result<(), CoreError> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM works WHERE series_id = ?1",
+        [series_id],
+        |row| row.get(0),
+    )?;
+    if count == 0 {
+        let removed = tx.execute("DELETE FROM series WHERE series_id = ?1", [series_id])?;
+        if removed > 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO series_tombstones(series_id, updated_at) VALUES (?1, ?2)",
+                params![series_id, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn set_work_series_tx(
+    tx: &Transaction<'_>,
+    work_id: &str,
+    raw_series_name: &str,
+    now: &str,
+) -> Result<(), CoreError> {
+    let new_name = trim_key(raw_series_name);
+    let old_series_id: Option<String> = tx
+        .query_row(
+            "SELECT series_id FROM works WHERE work_id = ?1",
+            [work_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    if new_name.is_empty() {
+        tx.execute(
+            "UPDATE works SET series_id = NULL, series_name = NULL, series_updated_at = ?1 WHERE work_id = ?2",
+            params![now, work_id],
+        )?;
+        if let Some(old_sid) = old_series_id {
+            prune_empty_series_tx(tx, &old_sid, now)?;
+        }
+        return Ok(());
+    }
+
+    let existing_target: Option<String> = tx
+        .query_row(
+            "SELECT series_id FROM series WHERE name = ?1 ORDER BY updated_at DESC, series_id ASC LIMIT 1",
+            [new_name],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(target_sid) = existing_target {
+        if old_series_id.as_deref() == Some(target_sid.as_str()) {
+            tx.execute(
+                "UPDATE works SET series_name = ?1 WHERE work_id = ?2",
+                params![new_name, work_id],
+            )?;
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE works SET series_id = ?1, series_name = ?2, series_updated_at = ?3 WHERE work_id = ?4",
+            params![target_sid, new_name, now, work_id],
+        )?;
+        if let Some(old_sid) = old_series_id {
+            prune_empty_series_tx(tx, &old_sid, now)?;
+        }
+        return Ok(());
+    }
+
+    // New series name does not exist yet. If this work is the sole member of its current series,
+    // rename the series in place so all series-level tags follow automatically.
+    if let Some(ref old_sid) = old_series_id {
+        let member_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM works WHERE series_id = ?1",
+            [old_sid],
+            |row| row.get(0),
+        )?;
+        if member_count == 1 {
+            tx.execute(
+                "UPDATE series SET name = ?1, updated_at = ?2 WHERE series_id = ?3",
+                params![new_name, now, old_sid],
+            )?;
+            tx.execute(
+                "UPDATE works SET series_name = ?1, series_updated_at = ?2 WHERE work_id = ?3",
+                params![new_name, now, work_id],
+            )?;
+            return Ok(());
+        }
+    }
+
+    let (new_sid, norm_name) = resolve_or_create_series_tx(tx, new_name, now)?
+        .expect("non-empty series name resolves to a series row");
+    tx.execute(
+        "UPDATE works SET series_id = ?1, series_name = ?2, series_updated_at = ?3 WHERE work_id = ?4",
+        params![new_sid, norm_name, now, work_id],
+    )?;
+    if let Some(old_sid) = old_series_id {
+        prune_empty_series_tx(tx, &old_sid, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_work_tags_tx(
+    tx: &Transaction<'_>,
+    from: &str,
+    to: &str,
+    now: &str,
+) -> Result<(), CoreError> {
+    if from == to {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT tag_id FROM shelf_tag_links WHERE work_id = ?1 AND deleted = 0 ORDER BY rowid",
+    )?;
+    let tag_ids: Vec<String> = stmt
+        .query_map([from], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    for tag_id in tag_ids {
+        let link_key = tag_link_key(None, Some(to), &tag_id);
+        tx.execute(
+            "INSERT INTO shelf_tag_links(link_key, series_id, work_id, tag_id, updated_at, deleted)
+             VALUES (?1, NULL, ?2, ?3, ?4, 0)
+             ON CONFLICT(link_key) DO UPDATE SET
+                 updated_at = CASE WHEN deleted = 1 THEN excluded.updated_at ELSE updated_at END,
+                 deleted = 0",
+            params![link_key, to, tag_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_series_tags_tx(
+    tx: &Transaction<'_>,
+    from: &str,
+    to: &str,
+    now: &str,
+) -> Result<(), CoreError> {
+    if from == to {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT tag_id FROM shelf_tag_links WHERE series_id = ?1 AND deleted = 0 ORDER BY rowid",
+    )?;
+    let tag_ids: Vec<String> = stmt
+        .query_map([from], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    for tag_id in tag_ids {
+        let link_key = tag_link_key(Some(to), None, &tag_id);
+        tx.execute(
+            "INSERT INTO shelf_tag_links(link_key, series_id, work_id, tag_id, updated_at, deleted)
+             VALUES (?1, ?2, NULL, ?3, ?4, 0)
+             ON CONFLICT(link_key) DO UPDATE SET
+                 updated_at = CASE WHEN deleted = 1 THEN excluded.updated_at ELSE updated_at END,
+                 deleted = 0",
+            params![link_key, to, tag_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+fn migrate_series_and_shelf_tags(conn: &mut Connection) -> Result<(), CoreError> {
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_works_series_id ON works(series_id)", [])?;
+    let now = now_utc_iso();
+    let tx = conn.transaction()?;
+    link_unlinked_work_series_tx(&tx, &now)?;
+    if has_table(&tx, "work_tags")? {
+        let mut stmt = tx.prepare("SELECT work_id, tag FROM work_tags ORDER BY rowid")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        for (work_id, raw_tag) in rows {
+            for tag in normalize_shelf_tags(&[raw_tag]) {
+                let tag_id = ensure_tag_tx(&tx, &tag, &now)?;
+                let key = tag_link_key(None, Some(&work_id), &tag_id);
+                tx.execute(
+                    "INSERT OR IGNORE INTO shelf_tag_links(link_key, series_id, work_id, tag_id, updated_at, deleted)
+                     VALUES (?1, NULL, ?2, ?3, ?4, 0)",
+                    params![key, work_id, tag_id, now],
+                )?;
+            }
+        }
+        tx.execute("DROP TABLE work_tags", [])?;
+    }
+    if has_table(&tx, "series_tags")? {
+        let mut stmt = tx.prepare("SELECT series_name, tag FROM series_tags ORDER BY rowid")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        for (series_name, raw_tag) in rows {
+            let Some((series_id, _)) = resolve_or_create_series_tx(&tx, &series_name, &now)? else {
+                continue;
+            };
+            for tag in normalize_shelf_tags(&[raw_tag]) {
+                let tag_id = ensure_tag_tx(&tx, &tag, &now)?;
+                let key = tag_link_key(Some(&series_id), None, &tag_id);
+                tx.execute(
+                    "INSERT OR IGNORE INTO shelf_tag_links(link_key, series_id, work_id, tag_id, updated_at, deleted)
+                     VALUES (?1, ?2, NULL, ?3, ?4, 0)",
+                    params![key, series_id, tag_id, now],
+                )?;
+            }
+        }
+        tx.execute("DROP TABLE series_tags", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -3030,12 +3633,23 @@ fn cleanup_work_and_edition_tx(
         |row| row.get(0),
     )?;
     if work_sources == 0 {
-        merge_work_tags_tx(tx, work_id, destination_work_id)?;
+        let old_series_id: Option<String> = tx
+            .query_row(
+                "SELECT series_id FROM works WHERE work_id = ?1",
+                params![work_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        merge_work_tags_tx(tx, work_id, destination_work_id, now)?;
         tx.execute("DELETE FROM works WHERE work_id = ?1", params![work_id])?;
         tx.execute(
             "INSERT OR REPLACE INTO deleted_entities VALUES ('work', ?1, ?2)",
             params![work_id, now],
         )?;
+        if let Some(old_sid) = old_series_id {
+            prune_empty_series_tx(tx, &old_sid, now)?;
+        }
     } else {
         recompute_work_last_read_tx(tx, work_id, None, now)?;
     }
