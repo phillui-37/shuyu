@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, Show, useContext } from "solid-js";
-import { ipc } from "../ipc";
+import { saveShelfTags } from "../ipc";
 import { parseShelfTags } from "../shelfTags";
 import { AppStoreContext } from "../state/appStore";
 import { ModalDialog } from "./ModalDialog";
@@ -21,8 +21,7 @@ export function ShelfTagsDialog() {
     setError("");
     setSaving(true);
     try {
-      const works = await ipc.setShelfTags(current.workId, current.scope, parseShelfTags(input.value), current.tags);
-      actions.updateWorks(works);
+      await saveShelfTags(current.workId, current.scope, parseShelfTags(input.value), current.tags, actions.updateWorks);
       if (target() === current) actions.closeDialog();
     } catch (err) {
       const message = `儲存標籤失敗：${err instanceof Error ? err.message : String(err)}`;

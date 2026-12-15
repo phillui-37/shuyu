@@ -336,3 +336,18 @@ export async function onAppEvent<K extends keyof AppEvents>(
     return unlisten;
   }
 }
+
+export async function saveShelfTags(
+  workId: string, scope: ShelfTagScope, tags: string[], expectedTags: string[],
+  updateWorks: (works: WorkSummary[]) => void,
+) {
+  let works: WorkSummary[];
+  try {
+    works = await ipc.setShelfTags(workId, scope, tags, expectedTags);
+  } catch (error) {
+    // Another desktop instance may have changed the tags or series membership.
+    updateWorks((await ipc.getBootstrapState()).works);
+    throw error;
+  }
+  updateWorks(works);
+}

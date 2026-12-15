@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ipc, type WorkSummary } from "../ipc.ts";
+import { ipc, saveShelfTags, type WorkSummary } from "../ipc.ts";
 import { groupWorksBySeries } from "../pagination.ts";
 import { filterWorksByTag, parseShelfTags, shelfTagOptions } from "../shelfTags.ts";
 
@@ -57,4 +57,17 @@ test("preview IPC edits and removes each tag scope independently as series membe
   assert.deepEqual(shelfTagOptions(cleared), []);
   await assert.rejects(ipc.setShelfTags(single.workId, series, ["x"], []), /系列/);
   await assert.rejects(ipc.setShelfTags("missing", "volume", [], []), /作品/);
+});
+
+test("a stale editor refreshes the shelf so reopening can save the latest tags", async () => {
+  let shelf = (await ipc.getBootstrapState()).works;
+  const id = shelf[0].workId;
+  const open = () => [...(shelf.find((work) => work.workId === id)?.volumeTags ?? [])];
+  const update = (works: WorkSummary[]) => { shelf = works; };
+  const original = open();
+  await ipc.setShelfTags(id, "volume", ["external"], original);
+  await assert.rejects(saveShelfTags(id, "volume", [], original, update), /標籤已變更/);
+  assert.deepEqual(open(), ["external"]);
+  await saveShelfTags(id, "volume", original, open(), update);
+  assert.deepEqual(open(), original);
 });

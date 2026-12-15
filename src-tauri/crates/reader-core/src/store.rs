@@ -3045,6 +3045,12 @@ fn cleanup_work_and_edition_tx(
     )?;
     if work_sources == 0 {
         merge_work_tags_tx(tx, work_id, destination_work_id)?;
+        // A pending remote deletion may still refer to this local merge's origin.
+        tx.execute(
+            "UPDATE OR IGNORE conflict_tag_destinations SET destination=?2 WHERE destination=?1",
+            params![work_id, destination_work_id],
+        )?;
+        tx.execute("DELETE FROM conflict_tag_destinations WHERE destination=?1", [work_id])?;
         tx.execute("DELETE FROM works WHERE work_id = ?1", params![work_id])?;
         tx.execute(
             "INSERT OR REPLACE INTO deleted_entities VALUES ('work', ?1, ?2)",

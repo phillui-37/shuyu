@@ -871,15 +871,22 @@ fn remote_merge_preserves_local_volume_tags_without_a_work_alias() {
 
 #[test]
 fn resolving_remote_work_deletion_after_restart_transfers_volume_tags() {
-    resolve_pending_tag_merge(false);
+    resolve_pending_tag_merge(MergeChain::None);
 }
 
 #[test]
 fn pending_volume_tags_follow_a_second_remote_merge() {
-    resolve_pending_tag_merge(true);
+    resolve_pending_tag_merge(MergeChain::Remote);
 }
 
-fn resolve_pending_tag_merge(chain: bool) {
+#[test]
+fn pending_volume_tags_follow_a_local_merge() {
+    resolve_pending_tag_merge(MergeChain::Local);
+}
+
+enum MergeChain { None, Local, Remote }
+
+fn resolve_pending_tag_merge(chain: MergeChain) {
     use reader_core::types::ShelfTagScope::Volume;
     let tmp = tempdir().unwrap();
     let adapter = DirectorySyncAdapter::new("dir:conflict", tmp.path().join("sync"));
@@ -901,13 +908,16 @@ fn resolve_pending_tag_merge(chain: bool) {
     assert!(result.conflicts.iter().any(|c| c.entity_key == x && c.field == "entity"));
     assert_eq!(b.get_source("x").unwrap().unwrap().work_id, y);
     assert!(b.get_work(&y).unwrap().unwrap().volume_tags.is_empty());
-    let destination = if chain {
-        import(&mut a, "z", 'c', None);
-        let z = a.get_source("z").unwrap().unwrap().work_id;
-        import(&mut a, "x", 'a', Some(z.clone()));
-        import(&mut a, "y", 'b', Some(z.clone()));
-        sync(&a, &adapter);
-        result = sync_with_adapter(&b, &adapter, "b").unwrap();
+    let destination = if !matches!(chain, MergeChain::None) {
+        let store = if matches!(chain, MergeChain::Local) { &mut b } else { &mut a };
+        import(store, "z", 'c', None);
+        let z = store.get_source("z").unwrap().unwrap().work_id;
+        import(store, "x", 'a', Some(z.clone()));
+        import(store, "y", 'b', Some(z.clone()));
+        if matches!(chain, MergeChain::Remote) {
+            sync(&a, &adapter);
+            result = sync_with_adapter(&b, &adapter, "b").unwrap();
+        }
         assert!(b.get_work(&y).unwrap().is_none());
         z
     } else {
@@ -921,6 +931,36 @@ fn resolve_pending_tag_merge(chain: bool) {
         &conflict.revision, ConflictChoice::Remote).unwrap();
     assert!(b.get_work(&x).unwrap().is_none());
     assert_eq!(b.get_work(&destination).unwrap().unwrap().volume_tags, ["from x"]);
+}
+
+#[test]
+fn accepting_work_deletion_before_source_binding_preserves_volume_tags() {
+    use reader_core::types::ShelfTagScope::Volume;
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:delete-first", tmp.path().join("sync"));
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let mut b = ReaderStore::open(&tmp.path().join("b.db"), None).unwrap();
+    import(&mut a, "x", 'a', None);
+    import(&mut a, "y", 'b', None);
+    let x = a.get_source("x").unwrap().unwrap().work_id;
+    let y = a.get_source("y").unwrap().unwrap().work_id;
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    b.set_shelf_tags(&x, Volume, &["local".into()], &[]).unwrap();
+    b.set_work_status(&x, WorkStatus::Reading).unwrap();
+    b.save_local_position("x", position(3), None).unwrap();
+    import(&mut a, "x", 'a', Some(y.clone()));
+    sync(&a, &adapter);
+    let outcome = sync_with_adapter(&b, &adapter, "b").unwrap();
+    let work = outcome.conflicts.iter().find(|c| c.entity_key == x && c.field == "entity").unwrap();
+    let remaining = resolve_sync_conflict(&b, adapter.target_id(), &work.conflict_id,
+        &work.revision, ConflictChoice::Remote).unwrap();
+    assert_eq!(b.get_work(&x).unwrap().unwrap().volume_tags, ["local"]);
+    let binding = remaining.iter().find(|c| c.entity_key == "x" && c.field == "binding").unwrap();
+    resolve_sync_conflict(&b, adapter.target_id(), &binding.conflict_id,
+        &binding.revision, ConflictChoice::Remote).unwrap();
+    assert!(b.get_work(&x).unwrap().is_none());
+    assert_eq!(b.get_work(&y).unwrap().unwrap().volume_tags, ["local"]);
 }
 
 #[test]

@@ -566,7 +566,8 @@ pub fn resolve_sync_conflict(
 ) -> Result<Vec<SyncConflictRecord>, CoreError> {
     let _lock = lock_sync(store)?;
     let tx = Transaction::new_unchecked(&store.conn, rusqlite::TransactionBehavior::Immediate)?;
-    let conflict = load_conflicts(store, target_id)?.into_iter().find(|item| item.conflict_id == conflict_id)
+    let conflicts = load_conflicts(store, target_id)?;
+    let conflict = conflicts.iter().find(|item| item.conflict_id == conflict_id).cloned()
         .filter(|item| item.revision == revision).ok_or(CoreError::ConflictRevisionMismatch)?;
     let before = capture(store)?;
     let mut local = before.clone();
@@ -597,7 +598,14 @@ pub fn resolve_sync_conflict(
     set_conflict_value(&mut previous, &conflict, &conflict.remote)?;
     let mut deleted_covers = Vec::new();
     let mut destinations = pending_tag_destinations(&tx, target_id)?;
-    if choice == ConflictChoice::Remote {
+    // The binding resolution removes the old work when its last source moves.
+    // Keep the parent (and its local tags) while that choice is outstanding.
+    let awaiting_binding = conflict.entity_kind == "work" && conflict.field == "entity"
+        && conflict.remote.is_null() && conflicts.iter().any(|other| {
+            other.field == "binding"
+                && before.sources.get(&other.entity_key).is_some_and(|s| s.work_id == conflict.entity_key)
+        });
+    if choice == ConflictChoice::Remote && !awaiting_binding {
         set_conflict_value(&mut after, &conflict, &conflict.remote)?;
         deleted_covers = apply(&tx, &before, &after, &[], &mut destinations)?;
     }
