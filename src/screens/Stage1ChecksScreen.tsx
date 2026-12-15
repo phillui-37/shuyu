@@ -1,3 +1,4 @@
+import { FeedbackPanel } from "./FeedbackPanel";
 import { spreadLabel } from "../stage4-helpers";
 import {
   DEFAULT_SYNC_HREF,
@@ -110,6 +111,19 @@ function DetailCheckRow(props: {
 }
 
 export function Stage1ChecksScreen() {
+  const [feedback, setFeedback] = createSignal(false);
+  return (
+    <>
+      <nav class="row-actions" aria-label="除錯">
+        <button class="btn" aria-pressed={feedback() ? "false" : "true"} onClick={() => setFeedback(false)}>Stage 1 驗收矩陣</button>
+        <button class="btn" aria-pressed={feedback() ? "true" : "false"} onClick={() => setFeedback(true)}>回饋</button>
+      </nav>
+      <Show when={feedback()} fallback={<ChecksPanel />}><FeedbackPanel /></Show>
+    </>
+  );
+}
+
+function ChecksPanel() {
   const [state, actions] = useContext(AppStoreContext);
   const [syncBusy, setSyncBusy] = createSignal(false);
   const [syncError, setSyncError] = createSignal("");
