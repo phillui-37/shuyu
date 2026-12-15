@@ -191,6 +191,39 @@ impl ReaderStore {
         Ok(())
     }
 
+    pub fn sync_schema_version(&self) -> Result<u32, CoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'sync_schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match raw.as_deref() {
+            Some("1") => crate::sync::SYNC_SCHEMA_VERSION_V1,
+            _ => crate::sync::SYNC_SCHEMA_VERSION_V2,
+        })
+    }
+
+    pub fn set_sync_schema_version(&self, version: u32) -> Result<u32, CoreError> {
+        let clamped = if version <= crate::sync::SYNC_SCHEMA_VERSION_V1 {
+            crate::sync::SYNC_SCHEMA_VERSION_V1
+        } else {
+            crate::sync::SYNC_SCHEMA_VERSION_V2
+        };
+        self.set_app_setting("sync_schema_version", &clamped.to_string())?;
+        Ok(clamped)
+    }
+
+    pub fn last_sync_backup_path(&self) -> Result<Option<String>, CoreError> {
+        self.get_app_setting("sync_last_v1_backup")
+    }
+
+    pub fn set_last_sync_backup_path(&self, path: &str) -> Result<(), CoreError> {
+        self.set_app_setting("sync_last_v1_backup", path)
+    }
+
     /// A blank secret retains the stored value only for the same origin and username.
     /// Changing either clears it unless a replacement secret is supplied.
     pub fn save_dav_account(&self, input: DavAccountInput) -> Result<DavAccountPublic, CoreError> {

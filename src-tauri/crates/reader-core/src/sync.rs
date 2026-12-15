@@ -5,7 +5,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::types::{ReadingDirection, SourcePosition, WorkStatus};
+use crate::types::{
+    PageTurnDirection, ReaderFontFamily, ReaderHudMetric, ReaderSettings, ReadingDirection,
+    SourcePosition, WorkStatus,
+};
 use crate::webdav::safe_relative;
 use crate::CoreError;
 
@@ -17,7 +20,9 @@ pub mod directory;
 pub mod thumbnails;
 pub mod webdav;
 
-pub use coordinator::{get_sync_state, resolve_sync_conflict, sync_with_adapter};
+pub use coordinator::{
+    get_sync_state, resolve_sync_conflict, sync_with_adapter, upgrade_sync_schema_v2,
+};
 pub use directory::DirectorySyncAdapter;
 pub use manual_checks::{
     manual_checks_webdav_href, merge_manual_checks, sync_manual_checks_with_adapter,
@@ -33,6 +38,9 @@ pub use thumbnails::{
     WebDavThumbnailSyncAdapter, THUMBNAILS_INDEX_FILENAME, THUMBNAILS_SUBDIR,
 };
 pub use webdav::WebDavSyncAdapter;
+
+pub const SYNC_SCHEMA_VERSION_V1: u32 = 1;
+pub const SYNC_SCHEMA_VERSION_V2: u32 = 2;
 
 pub type SyncRevision = String;
 
@@ -55,6 +63,72 @@ pub struct VersionedSnapshot {
     pub snapshot: SyncSnapshot,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_hud_metrics() -> Vec<ReaderHudMetric> {
+    vec![ReaderHudMetric::Clock, ReaderHudMetric::ContinuousTime]
+}
+
+fn default_rest_reminder_minutes() -> u32 {
+    45
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SyncReaderSettings {
+    pub font_size: u32,
+    pub font_family: ReaderFontFamily,
+    #[serde(default = "default_true")]
+    pub hud_enabled: bool,
+    #[serde(default = "default_hud_metrics")]
+    pub hud_metrics: Vec<ReaderHudMetric>,
+    #[serde(default = "default_true")]
+    pub reminders_enabled: bool,
+    #[serde(default = "default_rest_reminder_minutes")]
+    pub rest_reminder_minutes: u32,
+    pub updated_at: String,
+}
+
+impl SyncReaderSettings {
+    pub fn from_reader_settings(mut settings: ReaderSettings, updated_at: String) -> Self {
+        settings.clamp();
+        Self {
+            font_size: settings.font_size,
+            font_family: settings.font_family,
+            hud_enabled: settings.hud_enabled,
+            hud_metrics: settings.hud_metrics,
+            reminders_enabled: settings.reminders_enabled,
+            rest_reminder_minutes: settings.rest_reminder_minutes,
+            updated_at,
+        }
+    }
+
+    pub fn to_reader_settings(&self) -> ReaderSettings {
+        let mut settings = ReaderSettings {
+            font_size: self.font_size,
+            font_family: self.font_family,
+            hud_enabled: self.hud_enabled,
+            hud_metrics: self.hud_metrics.clone(),
+            reminders_enabled: self.reminders_enabled,
+            rest_reminder_minutes: self.rest_reminder_minutes,
+        };
+        settings.clamp();
+        settings
+    }
+
+    pub fn clamp(&mut self) {
+        let normalized = self.to_reader_settings();
+        self.font_size = normalized.font_size;
+        self.font_family = normalized.font_family;
+        self.hud_enabled = normalized.hud_enabled;
+        self.hud_metrics = normalized.hud_metrics;
+        self.reminders_enabled = normalized.reminders_enabled;
+        self.rest_reminder_minutes = normalized.rest_reminder_minutes;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyncSnapshot {
@@ -65,6 +139,8 @@ pub struct SyncSnapshot {
     pub ancestor_operation_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_seqs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_settings: Option<SyncReaderSettings>,
     pub works: BTreeMap<String, SyncWork>,
     pub editions: BTreeMap<String, SyncEdition>,
     pub sources: BTreeMap<String, SyncSource>,
@@ -111,6 +187,8 @@ pub struct SyncSource {
     pub edition_label: Option<String>,
     pub detected_direction: Option<ReadingDirection>,
     pub direction_pref: ReadingDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_turn_direction: Option<PageTurnDirection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dav_href: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,10 +198,11 @@ pub struct SyncSource {
 impl Default for SyncSnapshot {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SYNC_SCHEMA_VERSION_V2,
             operation_id: None,
             ancestor_operation_ids: Vec::new(),
             device_seqs: BTreeMap::new(),
+            reader_settings: None,
             works: BTreeMap::new(), editions: BTreeMap::new(),
             sources: BTreeMap::new(), positions: BTreeMap::new(), tombstones: BTreeMap::new(),
         }
@@ -178,6 +257,11 @@ pub(crate) fn portable_identity(raw: &str) -> String {
 
 impl SyncSnapshot {
     pub(crate) fn sanitize(&mut self) {
+        if self.schema_version == SYNC_SCHEMA_VERSION_V1 {
+            self.reader_settings = None;
+        } else if let Some(settings) = &mut self.reader_settings {
+            settings.clamp();
+        }
         for source in self.sources.values_mut() {
             source.identity_key = portable_identity(&source.identity_key);
             source.dav_href = source.dav_href.take().filter(|href| safe_relative(href))
@@ -187,6 +271,11 @@ impl SyncSnapshot {
             } else {
                 source.url.as_deref().and_then(web_url)
             };
+            if self.schema_version == SYNC_SCHEMA_VERSION_V1 {
+                source.page_turn_direction = None;
+            } else if source.page_turn_direction == Some(PageTurnDirection::Auto) {
+                source.page_turn_direction = None;
+            }
         }
         for (id, position) in &mut self.positions {
             position.chapter_id = position.chapter_id.take().and_then(|chapter| {
@@ -250,7 +339,7 @@ impl SyncSnapshot {
     }
 
     fn validate(&self) -> Result<(), CoreError> {
-        if self.schema_version != 1
+        if !matches!(self.schema_version, SYNC_SCHEMA_VERSION_V1 | SYNC_SCHEMA_VERSION_V2)
             || self.editions.values().any(|edition| !edition.deleted
                 && !self.works.get(&edition.work_id).is_some_and(|work| !work.deleted))
             || self.sources.values().any(|source|
@@ -323,5 +412,27 @@ pub struct SyncStateSummary {
     pub last_synced_at: Option<String>,
     pub last_revision: Option<SyncRevision>,
     pub conflicts: Vec<SyncConflictRecord>,
+    #[serde(default = "default_sync_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub baseline_schema_version: Option<u32>,
+    #[serde(default)]
+    pub needs_v2_migration: bool,
+    #[serde(default)]
+    pub last_backup_path: Option<String>,
+}
+
+fn default_sync_schema_version() -> u32 {
+    SYNC_SCHEMA_VERSION_V2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeMigrationOutcome {
+    pub outcome: SyncOutcome,
+    pub backup_path: Option<String>,
+    pub backup_sha256: Option<String>,
+    pub migrated_from_version: Option<u32>,
+    pub schema_version: u32,
 }
 

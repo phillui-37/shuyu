@@ -28,6 +28,7 @@ import {
   type SpreadMode,
   type Stage1Capability,
   type UpdateCheckResult,
+  type UpgradeMigrationOutcome,
   type WorkDetailsInput,
   type WorkStatus,
   type WorkSummary,
@@ -59,6 +60,7 @@ type LocalLifecycle = {
   resize: () => void;
   getInteractionEpoch: () => number;
   applySyncedSource: (source: SourceRecord) => Promise<boolean>;
+  applySyncedSettings?: (settings: ReaderSettings) => Promise<void>;
   onAppPaused?: () => void;
   onAppResumed?: () => void;
 };
@@ -148,6 +150,8 @@ export interface AppStoreActions {
   setSyncSettings: (backend: SyncNowInput["backend"], accountId: string, directory: string) => void;
   refreshSyncState: () => Promise<void>;
   toggleSyncOffline: (offline: boolean) => Promise<void>;
+  setSyncSchemaVersion: (version: 1 | 2) => Promise<void>;
+  upgradeSyncSchemaV2: () => Promise<UpgradeMigrationOutcome>;
   syncNow: () => Promise<void>;
   syncManualChecks: () => Promise<ManualChecksSyncOutcome>;
   resolveConflict: (conflictId: string, revision: string, choice: ConflictChoice) => Promise<boolean>;
@@ -336,10 +340,22 @@ export function createAppStore(): AppStoreValue {
     return Boolean(account && account.baseUrl.trim());
   }
 
-  function applySyncState(targetId: string, summary: SyncStateSummary, works?: WorkSummary[]) {
+  function applySyncState(
+    targetId: string,
+    summary: SyncStateSummary,
+    works?: WorkSummary[],
+    settings?: ReaderSettings,
+  ) {
     setState((draft) => {
       if (targetId === actions.syncTargetId()) draft.syncState = summary;
       if (works) draft.boot.works = works;
+      if (settings) {
+        draft.boot.settings = settings;
+        if (settings.remindersEnabled === false) {
+          reminderQueue.clearAll();
+          draft.activeReaderReminder = null;
+        }
+      }
     });
   }
 
@@ -390,12 +406,25 @@ export function createAppStore(): AppStoreValue {
         });
 
         const activeLocalId = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
-        const activeLocalSigBefore = activeLocalId ? positionSignature(savedSource(activeLocalId)?.position) : "";
+        const activeLocalBefore = activeLocalId ? savedSource(activeLocalId) : undefined;
+        const activeLocalSigBefore = activeLocalBefore ? positionSignature(activeLocalBefore.position) : "";
+        const activeLocalDirBefore = activeLocalBefore?.directionPref ?? null;
+        const activeLocalTurnBefore = activeLocalBefore?.pageTurnDirection ?? "auto";
         const activeExtId = state.screen === "external-reader" ? state.activeSession?.sourceId ?? null : null;
         const activeExtSigBefore = activeExtId ? positionSignature(savedSource(activeExtId)?.position) : "";
+        const settingsBeforeJson = JSON.stringify(state.boot.settings);
 
         syncRequest += 1;
-        applySyncState(targetId, response.state, response.works);
+        applySyncState(targetId, response.state, response.works, response.settings);
+
+        if (
+          response.settings
+          && JSON.stringify(response.settings) !== settingsBeforeJson
+          && state.screen === "local-reader"
+          && localReader?.applySyncedSettings
+        ) {
+          await localReader.applySyncedSettings(response.settings);
+        }
 
         if (!manual && response.state.conflicts.length > 0) {
           actions.setNotice(`同步發現 ${response.state.conflicts.length} 筆衝突，請前往「同步」分頁處理。`);
@@ -415,10 +444,14 @@ export function createAppStore(): AppStoreValue {
               }
             });
             const expectedEpoch = activeLocalId === localSourceIdBefore ? localEpochBefore : 0;
+            const posChanged = positionSignature(updated.position) !== activeLocalSigBefore;
+            const prefsChanged =
+              updated.directionPref !== activeLocalDirBefore
+              || (updated.pageTurnDirection ?? "auto") !== activeLocalTurnBefore;
             if (
               localReader
               && localReader.getInteractionEpoch() === expectedEpoch
-              && positionSignature(updated.position) !== activeLocalSigBefore
+              && (posChanged || prefsChanged)
             ) {
               const jumped = await localReader.applySyncedSource(updated);
               if (jumped) {
@@ -721,6 +754,27 @@ export function createAppStore(): AppStoreValue {
       else await actions.refreshSyncState();
     },
 
+    async setSyncSchemaVersion(version) {
+      const target = actions.syncTargetId();
+      const summary = await ipc.setSyncSchemaVersion(version, target);
+      syncRequest += 1;
+      if (target === actions.syncTargetId()) applySyncState(target, summary);
+      else await actions.refreshSyncState();
+    },
+
+    async upgradeSyncSchemaV2() {
+      const target = actions.syncTargetId();
+      const response = await ipc.upgradeSyncSchemaV2({
+        targetId: target,
+        backend: state.syncBackend,
+        accountId: state.syncAccountId || null,
+        directoryPath: state.syncDirectory.trim() || null,
+      });
+      syncRequest += 1;
+      applySyncState(target, response.state, response.works, response.settings);
+      return response.migration;
+    },
+
     async syncNow() {
       await syncCoordinator.request("manual");
     },
@@ -753,7 +807,7 @@ export function createAppStore(): AppStoreValue {
       try {
         const response = await ipc.resolveSyncConflict(target, conflictId, revision, choice);
         syncRequest += 1;
-        applySyncState(target, response.state, response.works);
+        applySyncState(target, response.state, response.works, response.settings);
         return response.refreshed;
       } catch (error) {
         if (parseIpcErrorCode(error) !== "CONFLICT_REVISION_MISMATCH") throw error;

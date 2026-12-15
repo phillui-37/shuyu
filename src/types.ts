@@ -14,7 +14,6 @@ export type ReaderHudMetric =
 export interface ReaderSettings {
   fontSize: number;
   fontFamily: ReaderFontFamily;
-  pageTurnDirection?: PageTurnDirection;
   hudEnabled?: boolean;
   hudMetrics?: ReaderHudMetric[];
   remindersEnabled?: boolean;
@@ -89,6 +88,7 @@ export interface SourceRecord {
   editionLabel?: string | null;
   detectedDirection?: ReadingDirection | null;
   directionPref: ReadingDirection; // defaults to "vertical-rl" when unspecified
+  pageTurnDirection?: PageTurnDirection; // per-book override; defaults to "auto"
   position?: SourcePosition | null;
 }
 
@@ -218,6 +218,7 @@ export interface UpsertSourceInput {
   editionLabel?: string | null;
   detectedDirection?: ReadingDirection | null;
   directionPref?: ReadingDirection;
+  pageTurnDirection?: PageTurnDirection;
   position?: SourcePosition | null;
 }
 
@@ -501,6 +502,10 @@ export interface SyncStateSummary {
   lastSyncedAt: string | null;
   lastRevision: string | null;
   conflicts: SyncConflictRecord[];
+  schemaVersion?: number;
+  baselineSchemaVersion?: number | null;
+  needsV2Migration?: boolean;
+  lastBackupPath?: string | null;
 }
 
 export interface SyncNowInput {
@@ -520,6 +525,22 @@ export interface SyncNowResponse {
   outcome: SyncOutcome;
   state: SyncStateSummary;
   works: WorkSummary[];
+  settings: ReaderSettings;
+}
+
+export interface UpgradeMigrationOutcome {
+  outcome: SyncOutcome;
+  backupPath?: string | null;
+  backupSha256?: string | null;
+  migratedFromVersion?: number | null;
+  schemaVersion: number;
+}
+
+export interface UpgradeSyncSchemaResponse {
+  migration: UpgradeMigrationOutcome;
+  state: SyncStateSummary;
+  works: WorkSummary[];
+  settings: ReaderSettings;
 }
 
 export interface SyncManualChecksInput {
@@ -540,6 +561,7 @@ export interface ManualChecksSyncOutcome {
 export interface ResolveConflictResponse {
   state: SyncStateSummary;
   works: WorkSummary[];
+  settings: ReaderSettings;
   refreshed: boolean;
 }
 

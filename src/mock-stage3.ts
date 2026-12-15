@@ -2,7 +2,7 @@ import { buildNextcloudDavUrl, manualChecksWebdavHref, MANUAL_CHECKS_FILENAME, M
 import type {
   BookCacheProgress, CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
   ConflictChoice, DavAccountPublic, DavAccountPurpose, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
-  ManualChecksSyncOutcome, ProviderSpreadAcceptance,
+  ManualChecksSyncOutcome, ProviderSpreadAcceptance, ReaderSettings,
   SaveDavAccountInput, SourcePosition, SourceRecord, RecoveryConfirmation, RecoveryPreview,
   Stage1CheckRecord, SyncConflictRecord, SyncManualChecksInput, SyncNowInput, SyncStateSummary, WorkSummary,
 } from "./types.ts";
@@ -184,6 +184,8 @@ interface Target {
 export function createMockStage3(
   getWorks: () => WorkSummary[],
   inspect: (path: string) => Promise<LocalInspectionResponse>,
+  getSettings?: () => ReaderSettings,
+  setSettings?: (next: ReaderSettings) => void,
 ) {
   const accounts = new Map<string, DavAccountPublic>();
   const accountGenerations = new Map<string, number>();
@@ -199,8 +201,19 @@ export function createMockStage3(
   const works = getWorks;
   const sources = () => works().flatMap((work) => work.editions.flatMap((edition) => edition.sources));
   let offline = false;
+  let schemaVersion = 2;
+  let lastBackupPath: string | null = null;
   let revision = 0;
   let batchSeq = 0;
+  const currentSettings = (): ReaderSettings =>
+    copy(getSettings?.() ?? {
+      fontSize: 19,
+      fontFamily: "serif",
+      hudEnabled: true,
+      hudMetrics: ["clock", "continuousTime"],
+      remindersEnabled: true,
+      restReminderMinutes: 45,
+    });
 
   function account(id: string, expectedPurpose?: DavAccountPurpose): DavAccountPublic {
     const config = accounts.get(id);
@@ -226,6 +239,8 @@ export function createMockStage3(
           entries.set(`source:${source.sourceId}`, {
             identityKey: source.identityKey, providerId: source.providerId, title: source.title,
             fileHash: source.fileHash, davHref: source.davHref, directionPref: source.directionPref,
+            ...(schemaVersion >= 2 && source.pageTurnDirection && source.pageTurnDirection !== "auto"
+              ? { pageTurnDirection: source.pageTurnDirection } : {}),
           });
           if (source.position) {
             const position = copy(source.position);
@@ -256,6 +271,10 @@ export function createMockStage3(
       lastSyncedAt: t.syncedAt,
       lastRevision: t.revision,
       conflicts: t.conflicts,
+      schemaVersion,
+      baselineSchemaVersion: t.syncedAt ? schemaVersion : null,
+      needsV2Migration: schemaVersion < 2,
+      lastBackupPath,
     });
   }
 
@@ -328,7 +347,7 @@ export function createMockStage3(
     }
     return {
       outcome: { status: conflicts.length ? "conflict" : "synced", conflicts: copy(conflicts), revision: t.revision },
-      state: summary(input.targetId), works: copy(works()),
+      state: summary(input.targetId), works: copy(works()), settings: currentSettings(),
     };
   }
 
@@ -705,7 +724,32 @@ export function createMockStage3(
         if (choice === "remote") apply(conflictId, conflict.remote);
         t.conflicts = t.conflicts.filter((item) => item !== conflict);
       }
-      return { state: summary(targetId), works: copy(works()), refreshed };
+      return { state: summary(targetId), works: copy(works()), settings: currentSettings(), refreshed };
+    },
+    setSchemaVersion(nextVersion: number, targetId = "webdav") {
+      schemaVersion = nextVersion <= 1 ? 1 : 2;
+      return summary(targetId);
+    },
+    upgradeSchemaV2(input: SyncNowInput) {
+      const migratedFromVersion = schemaVersion;
+      if (migratedFromVersion === 1) {
+        lastBackupPath = "mock://sync-backups/progress-v1-backup.json";
+      }
+      schemaVersion = 2;
+      const res = sync(input);
+      if (setSettings) setSettings(res.settings);
+      return {
+        migration: {
+          outcome: res.outcome,
+          backupPath: lastBackupPath,
+          backupSha256: lastBackupPath ? "mock-sha256" : null,
+          migratedFromVersion,
+          schemaVersion,
+        },
+        state: res.state,
+        works: res.works,
+        settings: res.settings,
+      };
     },
   };
 }

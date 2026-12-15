@@ -1306,7 +1306,7 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
         language: None, series_name: None, volume_number: None, cover_data_url: None,
         file_hash: Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into()),
         file_size: Some(100), edition_label: None, detected_direction: None,
-        direction_pref: Some(reader_core::ReadingDirection::VerticalRl), position: None,
+        direction_pref: Some(reader_core::ReadingDirection::VerticalRl), page_turn_direction: None, position: None,
     }).unwrap();
     let remote_adapter = reader_core::sync::DirectorySyncAdapter::new("dir-reconcile", sync_dir.clone());
     reader_core::sync::sync_with_adapter(&store_remote, &remote_adapter, "dev-remote").unwrap();
@@ -1321,7 +1321,7 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
         language: None, series_name: None, volume_number: None, cover_data_url: None,
         file_hash: Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into()),
         file_size: Some(100), edition_label: None, detected_direction: None,
-        direction_pref: Some(reader_core::ReadingDirection::VerticalRl), position: None,
+        direction_pref: Some(reader_core::ReadingDirection::VerticalRl), page_turn_direction: None, position: None,
     }).unwrap();
     let local_src_id = local_works[0].editions[0].sources[0].source_id.clone();
     store_local.bind_dav_source(&local_src_id, "a", "novels/primary.epub").unwrap();
@@ -1353,6 +1353,7 @@ fn placeholder_etag_and_lazy_materialization_deduplicate_identical_hash() {
         file_hash: Some(cached_hash.clone()), file_size: Some(cached_bytes.len() as u64),
         edition_label: None, detected_direction: None,
         direction_pref: Some(reader_core::ReadingDirection::VerticalRl),
+        page_turn_direction: None,
         position: Some(reader_core::SourcePosition {
             chapter_id: Some("ch-1".into()),
             chapter_title: Some("第一章".into()),
@@ -1446,7 +1447,7 @@ fn cover_protocol_validator_and_prefix_serving_enforce_strict_filenames_and_lega
         title: "Cached Book".into(), author: "Author".into(), url: "/tmp/cached.epub".into(),
         language: None, series_name: None, volume_number: None, cover_data_url: Some(png.into()),
         file_hash: Some("e".repeat(64)), file_size: Some(12), edition_label: None,
-        detected_direction: None, direction_pref: None, position: None,
+        detected_direction: None, direction_pref: None, page_turn_direction: None, position: None,
     }).unwrap();
     let w = &works[0];
     let sha = w.cover_sha256.as_deref().unwrap();

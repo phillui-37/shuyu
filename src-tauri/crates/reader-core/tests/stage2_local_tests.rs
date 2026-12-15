@@ -355,7 +355,6 @@ fn stage2_settings_and_cover_persist_across_reopen() {
         let mut settings = ReaderSettings {
             font_size: 42,
             font_family: ReaderFontFamily::Sans,
-            page_turn_direction: PageTurnDirection::Ltr,
             ..Default::default()
         };
         settings.clamp();
@@ -363,7 +362,6 @@ fn stage2_settings_and_cover_persist_across_reopen() {
         store.save_reader_settings(ReaderSettings {
             font_size: 23,
             font_family: ReaderFontFamily::Sans,
-            page_turn_direction: PageTurnDirection::Ltr,
             ..Default::default()
         }).unwrap();
         let works = store.upsert_source_and_position(UpsertSourceInput {
@@ -381,6 +379,7 @@ fn stage2_settings_and_cover_persist_across_reopen() {
             edition_label: None,
             detected_direction: None,
             direction_pref: None,
+            page_turn_direction: Some(PageTurnDirection::Ltr),
             position: None,
             series_name: Some("Stored series".into()),
             volume_number: Some("2".into()),
@@ -398,21 +397,23 @@ fn stage2_settings_and_cover_persist_across_reopen() {
         ReaderSettings {
             font_size: 23,
             font_family: ReaderFontFamily::Sans,
-            page_turn_direction: PageTurnDirection::Ltr,
             ..Default::default()
         }
     );
     let work = store.get_work(&work_id).unwrap().unwrap();
     assert_eq!(work.cover_data_url.as_deref(), Some(cover));
+    assert_eq!(
+        work.editions[0].sources[0].page_turn_direction,
+        PageTurnDirection::Ltr
+    );
 }
 
 #[test]
 fn stage2_reader_settings_hud_defaults_and_clamping() {
     let legacy: ReaderSettings =
-        serde_json::from_str(r#"{"fontSize":20,"fontFamily":"sans"}"#).unwrap();
+        serde_json::from_str(r#"{"fontSize":20,"fontFamily":"sans","pageTurnDirection":"ltr"}"#).unwrap();
     assert_eq!(legacy.font_size, 20);
     assert_eq!(legacy.font_family, ReaderFontFamily::Sans);
-    assert_eq!(legacy.page_turn_direction, PageTurnDirection::Auto);
     assert!(legacy.hud_enabled);
     assert_eq!(
         legacy.hud_metrics,
@@ -428,7 +429,6 @@ fn stage2_reader_settings_hud_defaults_and_clamping() {
         .save_reader_settings(ReaderSettings {
             font_size: 19,
             font_family: ReaderFontFamily::Serif,
-            page_turn_direction: PageTurnDirection::Auto,
             hud_enabled: true,
             hud_metrics: vec![
                 ReaderHudMetric::Battery,
@@ -451,7 +451,6 @@ fn stage2_reader_settings_hud_defaults_and_clamping() {
         .save_reader_settings(ReaderSettings {
             font_size: 18,
             font_family: ReaderFontFamily::Serif,
-            page_turn_direction: PageTurnDirection::Rtl,
             hud_enabled: false,
             hud_metrics: vec![],
             reminders_enabled: false,
@@ -651,6 +650,7 @@ fn test_stage1_migration_and_local_identity_workflows() {
             edition_label: Some("台版".into()),
             detected_direction: Some(ReadingDirection::VerticalRl),
             direction_pref: Some(ReadingDirection::VerticalRl),
+            page_turn_direction: None,
             position: None,
             series_name: None,
             volume_number: None,
@@ -734,6 +734,7 @@ fn test_stage1_migration_and_local_identity_workflows() {
             edition_label: Some("日文原版".into()),
             detected_direction: Some(ReadingDirection::VerticalRl),
             direction_pref: Some(ReadingDirection::VerticalRl),
+            page_turn_direction: None,
             position: None,
             series_name: None,
             volume_number: None,
@@ -788,4 +789,80 @@ fn test_real_nextcloud_samples_if_env_set() {
             insp.metadata_incomplete
         );
     }
+}
+
+#[test]
+fn legacy_global_page_turn_direction_migrates_to_per_book_sources() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-turn.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE works (work_id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'unread', last_read_source_id TEXT, last_read_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE editions (edition_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, label TEXT NOT NULL, language TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+             CREATE TABLE sources (source_id TEXT PRIMARY KEY, edition_id TEXT NOT NULL, work_id TEXT NOT NULL, provider_id TEXT NOT NULL, identity_key TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', url TEXT NOT NULL, language TEXT, direction_pref TEXT NOT NULL DEFAULT 'vertical-rl', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE source_positions (source_id TEXT PRIMARY KEY, chapter_id TEXT, chapter_title TEXT, url TEXT, paragraph_index INTEGER, char_offset INTEGER, first_line_snippet TEXT, kindle_location TEXT, precision TEXT NOT NULL, direction TEXT NOT NULL, spread_mode TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE site_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, hosts_json TEXT NOT NULL, raw_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE stage1_checks (platform TEXT NOT NULL, provider_id TEXT NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL, PRIMARY KEY (platform, provider_id, capability));
+             CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO works VALUES ('w1','Book 1','Author','reading','s1','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO editions VALUES ('e1','w1','原版','ja',0,'2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sources VALUES ('s1','e1','w1','local-epub','isbn:1','Book 1','Author','book1.epub','ja','vertical-rl','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_settings VALUES ('reader', '{\"fontSize\":21,\"fontFamily\":\"sans\",\"pageTurnDirection\":\"ltr\"}', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut store = ReaderStore::open(&db_path, None).unwrap();
+    let migrated_source = store.get_source("s1").unwrap().unwrap();
+    assert_eq!(migrated_source.page_turn_direction, PageTurnDirection::Ltr);
+    let settings = store.get_reader_settings().unwrap();
+    assert_eq!(settings.font_size, 21);
+    assert_eq!(settings.font_family, ReaderFontFamily::Sans);
+
+    // Per-book updates persist independently on each source.
+    store
+        .save_local_position_with_prefs(
+            "s1",
+            SourcePosition {
+                chapter_id: Some("0".into()),
+                chapter_title: None,
+                url: Some("book1.epub".into()),
+                paragraph_index: Some(0),
+                char_offset: Some(0),
+                first_line_snippet: None,
+                kindle_location: None,
+                epub_cfi: None,
+                page_number: None,
+                page_ratio: None,
+                content_hash: None,
+                precision: PositionPrecision::ChapterOnly,
+                direction: ReadingDirection::VerticalRl,
+                spread_mode: SpreadMode::Single,
+                updated_at: "2026-12-02T00:00:00Z".into(),
+            },
+            Some(ReadingDirection::VerticalRl),
+            Some(PageTurnDirection::Rtl),
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_source("s1").unwrap().unwrap().page_turn_direction,
+        PageTurnDirection::Rtl
+    );
 }

@@ -37,6 +37,7 @@ import type {
   LocalBookOpenResult,
   LocalInspectionResponse,
   OpenExternalReaderResult,
+  PageTurnDirection,
   ProbeResult,
   ReadingDirection,
   RestoreOutcome,
@@ -45,6 +46,7 @@ import type {
   Stage1Capability,
   Stage1CheckRecord,
   UpdateCheckResult,
+  UpgradeSyncSchemaResponse,
   UpsertSourceInput,
   WorkDetailsInput,
   WorkStatus,
@@ -116,7 +118,12 @@ interface CommandMap {
   load_epub_chapter: { args: { sourceId: string; spineIndex: number }; result: EpubChapterPayload };
   read_local_book_bytes: { args: { sourceId: string }; result: ArrayBuffer };
   save_local_position: {
-    args: { sourceId: string; position: SourcePosition; directionPref?: ReadingDirection | null };
+    args: {
+      sourceId: string;
+      position: SourcePosition;
+      directionPref?: ReadingDirection | null;
+      pageTurnDirection?: PageTurnDirection | null;
+    };
     result: WorkSummary[];
   };
   save_reader_settings: { args: { settings: ReaderSettings }; result: BootstrapState };
@@ -133,7 +140,9 @@ interface CommandMap {
   cache_webdav_book: { args: CacheWebDavBookInput; result: CacheWebDavBookResponse };
   get_sync_state: { args: { targetId: string }; result: SyncStateSummary };
   set_sync_offline: { args: { offline: boolean; targetId?: string | null }; result: SyncStateSummary };
+  set_sync_schema_version: { args: { schemaVersion: number; targetId?: string | null }; result: SyncStateSummary };
   sync_now: { args: SyncNowInput; result: SyncNowResponse };
+  upgrade_sync_schema_v2: { args: SyncNowInput; result: UpgradeSyncSchemaResponse };
   sync_manual_checks: { args: SyncManualChecksInput; result: ManualChecksSyncOutcome };
   resolve_sync_conflict: {
     args: { targetId: string; conflictId: string; revision: string; choice: ConflictChoice };
@@ -237,7 +246,10 @@ export const ipc = {
   getSyncState: (targetId: string) => call("get_sync_state", { targetId }),
   setSyncOffline: (offline: boolean, targetId?: string | null) =>
     call("set_sync_offline", { offline, targetId }),
+  setSyncSchemaVersion: (schemaVersion: number, targetId?: string | null) =>
+    call("set_sync_schema_version", { schemaVersion, targetId }),
   syncNow: (input: SyncNowInput) => call("sync_now", input),
+  upgradeSyncSchemaV2: (input: SyncNowInput) => call("upgrade_sync_schema_v2", input),
   syncManualChecks: (input: SyncManualChecksInput) => call("sync_manual_checks", input),
   resolveSyncConflict: (targetId: string, conflictId: string, revision: string, choice: ConflictChoice) =>
     call("resolve_sync_conflict", { targetId, conflictId, revision, choice }),
@@ -248,7 +260,14 @@ export const ipc = {
     sourceId: string,
     position: SourcePosition,
     directionPref?: ReadingDirection | null,
-  ) => call("save_local_position", { sourceId, position, directionPref: directionPref ?? null }),
+    pageTurnDirection?: PageTurnDirection | null,
+  ) =>
+    call("save_local_position", {
+      sourceId,
+      position,
+      directionPref: directionPref ?? null,
+      pageTurnDirection: pageTurnDirection ?? null,
+    }),
   saveReaderSettings: (settings: ReaderSettings) => call("save_reader_settings", { settings }),
   saveWorkCover: (workId: string, coverDataUrl: string) => call("save_work_cover", { workId, coverDataUrl }),
 };

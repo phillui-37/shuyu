@@ -320,7 +320,9 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         backend_adapter::stage3::cache_webdav_book,
         backend_adapter::stage3::get_sync_state,
         backend_adapter::stage3::set_sync_offline,
+        backend_adapter::stage3::set_sync_schema_version,
         backend_adapter::stage3::sync_now,
+        backend_adapter::stage3::upgrade_sync_schema_v2,
         backend_adapter::stage3::sync_manual_checks,
         backend_adapter::stage3::resolve_sync_conflict,
     ]
@@ -373,7 +375,9 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         backend_adapter::stage3::cache_webdav_book,
         backend_adapter::stage3::get_sync_state,
         backend_adapter::stage3::set_sync_offline,
+        backend_adapter::stage3::set_sync_schema_version,
         backend_adapter::stage3::sync_now,
+        backend_adapter::stage3::upgrade_sync_schema_v2,
         backend_adapter::stage3::resolve_sync_conflict,
     ]
 }

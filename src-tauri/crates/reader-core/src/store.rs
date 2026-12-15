@@ -17,7 +17,7 @@ use crate::rules::parse_site_profile;
 use crate::types::{
     ExportedSiteProfile, ProviderSpreadAcceptance, SiteProfileVersionSummary,
     BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, DavSourceAlias, EditionSummary,
-    PositionPrecision, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
+    PositionPrecision, PageTurnDirection, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
     SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
     ReaderSettings, WorkSummary,
 };
@@ -200,7 +200,12 @@ impl ReaderStore {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch(SCHEMA_SQL)?;
+        let had_page_turn_col = has_column(&conn, "sources", "page_turn_direction")?;
         ensure_stage2_columns(&conn)?;
+        ensure_column(&conn, "sources", "page_turn_direction", "TEXT NOT NULL DEFAULT 'auto'")?;
+        if !had_page_turn_col {
+            migrate_legacy_page_turn_direction(&conn)?;
+        }
         ensure_column(&conn, "works", "series_name", "TEXT")?;
         ensure_column(&conn, "works", "volume_number", "TEXT")?;
         ensure_column(&conn, "works", "cover_path", "TEXT")?;
@@ -321,26 +326,64 @@ impl ReaderStore {
     }
 
     pub fn get_reader_settings(&self) -> Result<ReaderSettings, CoreError> {
-        let value: Option<String> = self.conn.query_row(
-            "SELECT value FROM app_settings WHERE key = 'reader'",
-            [],
-            |row| row.get(0),
-        ).optional()?;
-        let mut settings = value
-            .map(|raw| serde_json::from_str::<ReaderSettings>(&raw))
-            .transpose()?
-            .unwrap_or_default();
-        settings.clamp();
-        Ok(settings)
+        Ok(self
+            .get_reader_settings_with_updated_at()?
+            .map(|(settings, _)| settings)
+            .unwrap_or_default())
+    }
+
+    pub fn get_reader_settings_with_updated_at(
+        &self,
+    ) -> Result<Option<(ReaderSettings, String)>, CoreError> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT value, updated_at FROM app_settings WHERE key = 'reader'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((raw, updated_at)) => {
+                let mut settings = serde_json::from_str::<ReaderSettings>(&raw)?;
+                settings.clamp();
+                Ok(Some((settings, updated_at)))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn save_reader_settings(&self, mut settings: ReaderSettings) -> Result<(), CoreError> {
         settings.clamp();
         let value = serde_json::to_string(&settings)?;
+        let prev_updated_at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT updated_at FROM app_settings WHERE key = 'reader'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let updated_at = next_monotonic_iso(prev_updated_at.as_deref());
         self.conn.execute(
             "INSERT INTO app_settings (key, value, updated_at) VALUES ('reader', ?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![value, now_utc_iso()],
+            params![value, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_reader_settings_with_timestamp(
+        &self,
+        mut settings: ReaderSettings,
+        updated_at: &str,
+    ) -> Result<(), CoreError> {
+        settings.clamp();
+        let value = serde_json::to_string(&settings)?;
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('reader', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![value, updated_at],
         )?;
         Ok(())
     }
@@ -992,7 +1035,7 @@ impl ReaderStore {
             .query_row(
                 "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
                         language, file_hash, file_size, edition_label, detected_direction, direction_pref,
-                        dav_account_id, dav_href, content_missing, metadata_placeholder, dav_etag
+                        page_turn_direction, dav_account_id, dav_href, content_missing, metadata_placeholder, dav_etag
                  FROM sources
                  WHERE source_id = ?1",
                 params![source_id],
@@ -1012,11 +1055,12 @@ impl ReaderStore {
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, Option<String>>(12)?,
                         row.get::<_, String>(13)?,
-                        row.get::<_, Option<String>>(14)?,
+                        row.get::<_, String>(14)?,
                         row.get::<_, Option<String>>(15)?,
-                        row.get::<_, bool>(16)?,
+                        row.get::<_, Option<String>>(16)?,
                         row.get::<_, bool>(17)?,
-                        row.get::<_, Option<String>>(18)?,
+                        row.get::<_, bool>(18)?,
+                        row.get::<_, Option<String>>(19)?,
                     ))
                 },
             )
@@ -1037,6 +1081,7 @@ impl ReaderStore {
             edition_label,
             detected_dir_str,
             dir_str,
+            page_turn_str,
             dav_account_id,
             dav_href,
             content_missing,
@@ -1068,6 +1113,7 @@ impl ReaderStore {
             edition_label,
             detected_direction,
             direction_pref: ReadingDirection::from_str(&dir_str)?,
+            page_turn_direction: PageTurnDirection::from_str(&page_turn_str).unwrap_or_default(),
             dav_account_id,
             dav_href,
             dav_etag,
@@ -1256,7 +1302,7 @@ impl ReaderStore {
         let mut src_stmt = self.conn.prepare(
             "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
                     language, file_hash, file_size, edition_label, detected_direction, direction_pref,
-                    dav_account_id, dav_href, content_missing, metadata_placeholder, dav_etag
+                    page_turn_direction, dav_account_id, dav_href, content_missing, metadata_placeholder, dav_etag
              FROM sources
              ORDER BY created_at ASC, source_id ASC",
         )?;
@@ -1276,11 +1322,12 @@ impl ReaderStore {
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, String>(13)?,
-                row.get::<_, Option<String>>(14)?,
+                row.get::<_, String>(14)?,
                 row.get::<_, Option<String>>(15)?,
-                row.get::<_, bool>(16)?,
+                row.get::<_, Option<String>>(16)?,
                 row.get::<_, bool>(17)?,
-                row.get::<_, Option<String>>(18)?,
+                row.get::<_, bool>(18)?,
+                row.get::<_, Option<String>>(19)?,
             ))
         })?;
 
@@ -1301,6 +1348,7 @@ impl ReaderStore {
                 edition_label,
                 detected_dir_str,
                 dir_str,
+                page_turn_str,
                 dav_account_id,
                 dav_href,
                 content_missing,
@@ -1331,6 +1379,7 @@ impl ReaderStore {
                     edition_label,
                     detected_direction,
                     direction_pref: ReadingDirection::from_str(&dir_str)?,
+                    page_turn_direction: PageTurnDirection::from_str(&page_turn_str).unwrap_or_default(),
                     dav_account_id,
                     dav_href,
                     dav_etag,
@@ -1519,6 +1568,9 @@ impl ReaderStore {
         let (source_id, final_work_id) = match existing_source {
             Some(existing) => {
                 let direction_pref = input.direction_pref.unwrap_or(existing.direction_pref);
+                let page_turn_direction = input
+                    .page_turn_direction
+                    .unwrap_or(existing.page_turn_direction);
                 let new_title = if input.title.trim().is_empty() {
                     existing.title.clone()
                 } else {
@@ -1581,9 +1633,9 @@ impl ReaderStore {
                          SET edition_id = ?1, work_id = ?2, provider_id = ?3, identity_key = ?4,
                              title = ?5, author = ?6, url = ?7, language = ?8,
                              file_hash = ?9, file_size = ?10, edition_label = ?11, detected_direction = ?12,
-                             direction_pref = ?13, updated_at = ?14,
+                             direction_pref = ?13, page_turn_direction = ?14, updated_at = ?15,
                              content_missing = CASE WHEN ?7 <> '' THEN 0 ELSE content_missing END
-                         WHERE source_id = ?15",
+                         WHERE source_id = ?16",
                         params![
                             dest_edition_id,
                             target_wid,
@@ -1598,6 +1650,7 @@ impl ReaderStore {
                             new_edition_label,
                             new_detected_dir.map(|d| d.as_str()),
                             direction_pref.as_str(),
+                            page_turn_direction.as_str(),
                             now,
                             existing.source_id,
                         ],
@@ -1616,9 +1669,9 @@ impl ReaderStore {
                          SET provider_id = ?1, identity_key = ?2, title = ?3, author = ?4,
                              url = ?5, language = ?6,
                              file_hash = ?7, file_size = ?8, edition_label = ?9, detected_direction = ?10,
-                             direction_pref = ?11, updated_at = ?12,
+                             direction_pref = ?11, page_turn_direction = ?12, updated_at = ?13,
                              content_missing = CASE WHEN ?5 <> '' THEN 0 ELSE content_missing END
-                         WHERE source_id = ?13",
+                         WHERE source_id = ?14",
                         params![
                             input.provider_id,
                             input.identity_key,
@@ -1631,6 +1684,7 @@ impl ReaderStore {
                             new_edition_label,
                             new_detected_dir.map(|d| d.as_str()),
                             direction_pref.as_str(),
+                            page_turn_direction.as_str(),
                             now,
                             existing.source_id,
                         ],
@@ -1657,6 +1711,7 @@ impl ReaderStore {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let direction_pref = input.direction_pref.unwrap_or(ReadingDirection::VerticalRl);
+                let page_turn_direction = input.page_turn_direction.unwrap_or_default();
                 let clean_title = input.title.trim().to_string();
                 let clean_author = input.author.trim().to_string();
                 let clean_url = input.url.trim().to_string();
@@ -1725,8 +1780,8 @@ impl ReaderStore {
                     "INSERT INTO sources (
                         source_id, edition_id, work_id, provider_id, identity_key,
                         title, author, url, language, file_hash, file_size, edition_label,
-                        detected_direction, direction_pref, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                        detected_direction, direction_pref, page_turn_direction, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                     params![
                         source_id,
                         edition_id,
@@ -1742,6 +1797,7 @@ impl ReaderStore {
                         clean_edition_label,
                         input.detected_direction.map(|d| d.as_str()),
                         direction_pref.as_str(),
+                        page_turn_direction.as_str(),
                         now,
                         now,
                     ],
@@ -2251,6 +2307,16 @@ impl ReaderStore {
         position: SourcePosition,
         direction_pref: Option<ReadingDirection>,
     ) -> Result<Vec<WorkSummary>, CoreError> {
+        self.save_local_position_with_prefs(source_id, position, direction_pref, None)
+    }
+
+    pub fn save_local_position_with_prefs(
+        &mut self,
+        source_id: &str,
+        position: SourcePosition,
+        direction_pref: Option<ReadingDirection>,
+        page_turn_direction: Option<PageTurnDirection>,
+    ) -> Result<Vec<WorkSummary>, CoreError> {
         let tx = self.conn.transaction()?;
         let now = now_utc_iso();
         let work_id: String = tx
@@ -2266,6 +2332,12 @@ impl ReaderStore {
             tx.execute(
                 "UPDATE sources SET direction_pref = ?1, updated_at = ?2 WHERE source_id = ?3",
                 params![dir.as_str(), now, source_id],
+            )?;
+        }
+        if let Some(turn_dir) = page_turn_direction {
+            tx.execute(
+                "UPDATE sources SET page_turn_direction = ?1, updated_at = ?2 WHERE source_id = ?3",
+                params![turn_dir.as_str(), now, source_id],
             )?;
         }
 
@@ -2433,16 +2505,84 @@ fn ensure_stage2_columns(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<(), CoreError> {
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, CoreError> {
     let pragma = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&pragma)?;
     let cols: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
-    if !cols.iter().any(|c| c == column) {
+    Ok(cols.iter().any(|c| c == column))
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<(), CoreError> {
+    if !has_column(conn, table, column)? {
         let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}");
         conn.execute(&alter, [])?;
     }
+    Ok(())
+}
+
+fn next_monotonic_iso(prev: Option<&str>) -> String {
+    let now = Utc::now();
+    if let Some(prev_str) = prev {
+        if let Ok(prev_dt) = chrono::DateTime::parse_from_rfc3339(prev_str) {
+            let prev_utc = prev_dt.with_timezone(&Utc);
+            if now <= prev_utc {
+                return (prev_utc + chrono::Duration::milliseconds(1))
+                    .to_rfc3339_opts(SecondsFormat::Millis, true);
+            }
+        }
+    }
+    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn migrate_legacy_page_turn_direction(conn: &Connection) -> Result<(), CoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = 'reader'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(legacy_str) = val.get("pageTurnDirection").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    let Ok(legacy_dir) = PageTurnDirection::from_str(legacy_str) else {
+        return Ok(());
+    };
+    if !legacy_dir.is_auto() {
+        let now = now_utc_iso();
+        conn.execute(
+            "UPDATE sources SET page_turn_direction = ?1 WHERE page_turn_direction = 'auto'",
+            params![legacy_dir.as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('legacy_page_turn_direction', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![legacy_dir.as_str(), now],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save_reader_settings_with_timestamp_tx(
+    tx: &Transaction<'_>,
+    mut settings: ReaderSettings,
+    updated_at: &str,
+) -> Result<(), CoreError> {
+    settings.clamp();
+    let value = serde_json::to_string(&settings)?;
+    tx.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('reader', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![value, updated_at],
+    )?;
     Ok(())
 }
 
@@ -2534,6 +2674,7 @@ struct ExistingSourceRow {
     edition_label: Option<String>,
     detected_direction: Option<ReadingDirection>,
     direction_pref: ReadingDirection,
+    page_turn_direction: PageTurnDirection,
 }
 
 fn find_existing_source(
@@ -2567,7 +2708,8 @@ fn query_source_by_clause(
 ) -> Result<Option<ExistingSourceRow>, CoreError> {
     let sql = format!(
         "SELECT source_id, edition_id, work_id, title, author, url, language,
-                file_hash, file_size, edition_label, detected_direction, direction_pref
+                file_hash, file_size, edition_label, detected_direction, direction_pref,
+                page_turn_direction
          FROM sources WHERE {where_clause} LIMIT 1"
     );
     let row = tx
@@ -2585,6 +2727,7 @@ fn query_source_by_clause(
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
             ))
         })
         .optional()?;
@@ -2603,6 +2746,7 @@ fn query_source_by_clause(
             edition_label,
             detected_dir_str,
             dir_str,
+            page_turn_str,
         )) => Ok(Some(ExistingSourceRow {
             source_id,
             edition_id,
@@ -2619,6 +2763,7 @@ fn query_source_by_clause(
                 .map(ReadingDirection::from_str)
                 .transpose()?,
             direction_pref: ReadingDirection::from_str(&dir_str)?,
+            page_turn_direction: PageTurnDirection::from_str(&page_turn_str).unwrap_or_default(),
         })),
         None => Ok(None),
     }
@@ -2632,7 +2777,8 @@ fn query_source_by_provider_and_key(
     let row = tx
         .query_row(
             "SELECT source_id, edition_id, work_id, title, author, url, language,
-                    file_hash, file_size, edition_label, detected_direction, direction_pref
+                    file_hash, file_size, edition_label, detected_direction, direction_pref,
+                    page_turn_direction
              FROM sources
              WHERE provider_id = ?1 AND identity_key = ?2
              ORDER BY created_at ASC
@@ -2652,6 +2798,7 @@ fn query_source_by_provider_and_key(
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
                 ))
             },
         )
@@ -2671,6 +2818,7 @@ fn query_source_by_provider_and_key(
             edition_label,
             detected_dir_str,
             dir_str,
+            page_turn_str,
         )) => Ok(Some(ExistingSourceRow {
             source_id,
             edition_id,
@@ -2687,6 +2835,7 @@ fn query_source_by_provider_and_key(
                 .map(ReadingDirection::from_str)
                 .transpose()?,
             direction_pref: ReadingDirection::from_str(&dir_str)?,
+            page_turn_direction: PageTurnDirection::from_str(&page_turn_str).unwrap_or_default(),
         })),
         None => Ok(None),
     }

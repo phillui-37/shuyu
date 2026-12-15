@@ -39,7 +39,7 @@ fn import_edition(
         identity_key: identity.into(), title: "Book".into(), author: "Author".into(),
         url: r"Z:\private\local-book.pdf".into(), language: Some(language.into()),
         file_hash: Some(hash.to_string().repeat(64)), file_size: Some(123), edition_label: None,
-        detected_direction: None, direction_pref: None, position: None,
+        detected_direction: None, direction_pref: None, page_turn_direction: None, position: None,
         series_name: None, volume_number: None, cover_data_url: None,
     }).unwrap();
 }
@@ -1142,7 +1142,7 @@ fn synced_work_without_thumbnail_backfills_on_materialization_and_open_then_sync
         title: "Old Progress Book".into(), author: "Author".into(),
         url: "/old-device/book.epub".into(), language: Some("zh-TW".into()),
         file_hash: Some(hash.clone()), file_size: Some(123), edition_label: None,
-        detected_direction: None, direction_pref: None, position: None,
+        detected_direction: None, direction_pref: None, page_turn_direction: None, position: None,
         series_name: None, volume_number: None, cover_data_url: None,
     }).unwrap();
     let work_id = a.list_works().unwrap()[0].work_id.clone();
@@ -1221,4 +1221,162 @@ fn synced_work_without_thumbnail_backfills_on_materialization_and_open_then_sync
     assert!(b.backfill_work_cover_bytes(&work_id, &png_b_bytes, "image/png").unwrap());
     assert!(b.work_has_usable_cover(&work_id).unwrap());
     assert_ne!(b.get_work(&work_id).unwrap().unwrap().cover_sha256.as_deref(), Some(sha_a.as_str()));
+}
+
+#[test]
+fn global_reader_settings_sync_lww_and_per_book_page_turn_direction_sync() {
+    use reader_core::{PageTurnDirection, ReaderFontFamily, ReaderHudMetric, ReaderSettings};
+
+    let tmp = tempdir().unwrap();
+    let sync_dir = tmp.path().join("sync-settings");
+    let adapter = DirectorySyncAdapter::new("dir-settings", &sync_dir);
+    let mut a = ReaderStore::open(&tmp.path().join("a/reader.db"), None).unwrap();
+    let mut b = ReaderStore::open(&tmp.path().join("b/reader.db"), None).unwrap();
+
+    import(&mut a, "book-1", 'a', None);
+    import(&mut a, "book-2", 'b', None);
+    a.save_local_position_with_prefs("book-1", position(2), None, Some(PageTurnDirection::Ltr))
+        .unwrap();
+    a.save_local_position_with_prefs("book-2", position(4), None, Some(PageTurnDirection::Auto))
+        .unwrap();
+    a.save_reader_settings_with_timestamp(
+        ReaderSettings {
+            font_size: 22,
+            font_family: ReaderFontFamily::Sans,
+            hud_enabled: true,
+            hud_metrics: vec![ReaderHudMetric::Battery, ReaderHudMetric::BookEta],
+            reminders_enabled: true,
+            rest_reminder_minutes: 30,
+        },
+        "2026-12-10T10:00:00.000Z",
+    )
+    .unwrap();
+
+    assert!(get_sync_state(&a, adapter.target_id()).unwrap().pending_changes_count >= 1);
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+
+    // Device B inherits all global reader settings and per-book pageTurnDirection.
+    assert_eq!(b.get_reader_settings().unwrap(), a.get_reader_settings().unwrap());
+    assert_eq!(
+        b.get_source("book-1").unwrap().unwrap().page_turn_direction,
+        PageTurnDirection::Ltr
+    );
+    assert_eq!(
+        b.get_source("book-2").unwrap().unwrap().page_turn_direction,
+        PageTurnDirection::Auto
+    );
+
+    // Concurrent edits to global reader settings resolve by Last-Write-Wins (newer updatedAt wins) with zero conflicts.
+    a.save_reader_settings_with_timestamp(
+        ReaderSettings {
+            font_size: 17,
+            font_family: ReaderFontFamily::Serif,
+            hud_enabled: false,
+            hud_metrics: vec![],
+            reminders_enabled: false,
+            rest_reminder_minutes: 0,
+        },
+        "2026-12-10T11:00:00.000Z",
+    )
+    .unwrap();
+    b.save_reader_settings_with_timestamp(
+        ReaderSettings {
+            font_size: 24,
+            font_family: ReaderFontFamily::Sans,
+            hud_enabled: true,
+            hud_metrics: vec![ReaderHudMetric::Clock],
+            reminders_enabled: true,
+            rest_reminder_minutes: 60,
+        },
+        "2026-12-10T12:00:00.000Z",
+    )
+    .unwrap();
+
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    sync(&a, &adapter);
+
+    assert_eq!(a.get_reader_settings().unwrap().font_size, 24);
+    assert_eq!(a.get_reader_settings().unwrap().rest_reminder_minutes, 60);
+    assert_eq!(b.get_reader_settings().unwrap(), a.get_reader_settings().unwrap());
+
+    // Reverting per-book pageTurnDirection back to Auto syncs cleanly across devices.
+    b.save_local_position_with_prefs("book-1", position(2), None, Some(PageTurnDirection::Auto))
+        .unwrap();
+    sync(&b, &adapter);
+    sync(&a, &adapter);
+    assert_eq!(
+        a.get_source("book-1").unwrap().unwrap().page_turn_direction,
+        PageTurnDirection::Auto
+    );
+}
+
+#[test]
+fn v1_compat_mode_and_upgrade_migration_v2_with_backup() {
+    use reader_core::sync::{upgrade_sync_schema_v2, SYNC_SCHEMA_VERSION_V1, SYNC_SCHEMA_VERSION_V2};
+    use reader_core::{PageTurnDirection, ReaderFontFamily, ReaderSettings};
+
+    let tmp = tempdir().unwrap();
+    let sync_dir = tmp.path().join("sync-migrate");
+    let adapter = DirectorySyncAdapter::new("dir-migrate", &sync_dir);
+    let mut a = ReaderStore::open(&tmp.path().join("a/reader.db"), None).unwrap();
+    let b = ReaderStore::open(&tmp.path().join("b/reader.db"), None).unwrap();
+
+    // Put both devices in v1 compatibility mode first.
+    a.set_sync_schema_version(SYNC_SCHEMA_VERSION_V1).unwrap();
+    b.set_sync_schema_version(SYNC_SCHEMA_VERSION_V1).unwrap();
+    import(&mut a, "book-v1", 'c', None);
+    a.save_local_position_with_prefs("book-v1", position(5), None, Some(PageTurnDirection::Ltr))
+        .unwrap();
+    a.save_reader_settings_with_timestamp(
+        ReaderSettings {
+            font_size: 23,
+            font_family: ReaderFontFamily::Sans,
+            ..Default::default()
+        },
+        "2026-12-10T10:00:00.000Z",
+    )
+    .unwrap();
+
+    sync(&a, &adapter);
+    // In v1 mode, written snapshot is strictly v1 and omits readerSettings / pageTurnDirection.
+    let v1_json = std::fs::read_to_string(sync_dir.join("progress-v1.json")).unwrap();
+    assert!(v1_json.contains("\"schemaVersion\":1"), "expected v1 JSON: {v1_json}");
+    assert!(!v1_json.contains("readerSettings"), "v1 JSON must omit readerSettings");
+    assert!(!v1_json.contains("pageTurnDirection"), "v1 JSON must omit pageTurnDirection");
+
+    let state_v1 = get_sync_state(&a, adapter.target_id()).unwrap();
+    assert_eq!(state_v1.schema_version, SYNC_SCHEMA_VERSION_V1);
+    assert_eq!(state_v1.baseline_schema_version, Some(SYNC_SCHEMA_VERSION_V1));
+    assert!(state_v1.needs_v2_migration);
+
+    // Upgrade Device A to v2 via explicit migration helper: creates local v1 backup and publishes v2.
+    let migration = upgrade_sync_schema_v2(&a, &adapter, "dev-a").unwrap();
+    assert_eq!(migration.outcome.status, "synced");
+    assert_eq!(migration.migrated_from_version, Some(SYNC_SCHEMA_VERSION_V1));
+    assert_eq!(migration.schema_version, SYNC_SCHEMA_VERSION_V2);
+    let backup_path = migration.backup_path.expect("expected v1 backup path");
+    assert!(std::path::Path::new(&backup_path).exists());
+    let backup_bytes = std::fs::read_to_string(&backup_path).unwrap();
+    assert!(backup_bytes.contains("\"schemaVersion\":1"));
+
+    let v2_json = std::fs::read_to_string(sync_dir.join("progress-v1.json")).unwrap();
+    assert!(v2_json.contains("\"schemaVersion\":2"));
+    assert!(v2_json.contains("readerSettings"));
+    assert!(v2_json.contains("\"pageTurnDirection\":\"ltr\""));
+
+    let state_v2 = get_sync_state(&a, adapter.target_id()).unwrap();
+    assert_eq!(state_v2.schema_version, SYNC_SCHEMA_VERSION_V2);
+    assert_eq!(state_v2.baseline_schema_version, Some(SYNC_SCHEMA_VERSION_V2));
+    assert!(!state_v2.needs_v2_migration);
+
+    // Device B (still configured as v1) auto-promotes to v2 when reading the upgraded remote, never downgrading it.
+    sync(&b, &adapter);
+    assert_eq!(b.sync_schema_version().unwrap(), SYNC_SCHEMA_VERSION_V2);
+    assert_eq!(b.get_reader_settings().unwrap().font_size, 23);
+    assert_eq!(
+        b.get_source("book-v1").unwrap().unwrap().page_turn_direction,
+        PageTurnDirection::Ltr
+    );
 }

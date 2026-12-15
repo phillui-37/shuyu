@@ -433,8 +433,8 @@ test("resolveEpubHref resolves relative TOC links, same-chapter fragments, and r
 });
 
 test("short final vertical-rl page (like 19.epub TOC p8) advances cleanly to next spine chapter (p9)", async () => {
-  const snapshots: Array<{ effectiveDirection: string; effectivePageTurnDirection: string }> = [];
-  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif", pageTurnDirection: "auto" }, {
+  const snapshots: Array<{ effectiveDirection: string; effectivePageTurnDirection: string; pageTurnPref: string }> = [];
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
     onSnapshot: (snap) => {
       snapshots.push(snap);
     },
@@ -443,9 +443,13 @@ test("short final vertical-rl page (like 19.epub TOC p8) advances cleanly to nex
     isToolsDialogOpen: () => false,
   });
   const loadedSpines: number[] = [];
-  const origSaveSettings = ipc.saveReaderSettings;
+  const savedTurns: Array<string | null | undefined> = [];
+  const origSavePos = ipc.saveLocalPosition;
   try {
-    ipc.saveReaderSettings = async (next) => ({ settings: next }) as unknown as Awaited<ReturnType<typeof origSaveSettings>>;
+    ipc.saveLocalPosition = async (_id, _pos, _dir, pageTurn) => {
+      savedTurns.push(pageTurn);
+      return [];
+    };
     const spine = Array.from({ length: 8 }, (_, index) => ({
       index,
       idref: index === 6 ? "toc" : index === 7 ? "p001" : `p${index}`,
@@ -456,7 +460,7 @@ test("short final vertical-rl page (like 19.epub TOC p8) advances cleanly to nex
     }));
     const opened = {
       format: "epub",
-      source: { sourceId: "s1", title: "19.epub", url: "19.epub" },
+      source: { sourceId: "s1", title: "19.epub", url: "19.epub", pageTurnDirection: "auto" },
       work: {},
       epub: {
         direction: "vertical-rl",
@@ -486,24 +490,26 @@ test("short final vertical-rl page (like 19.epub TOC p8) advances cleanly to nex
     assert.deepEqual(loadedSpines, [7]);
     assert.equal(engine["spineIndex"], 7);
 
-    // Override page-turn direction to LTR while keeping vertical-rl writing mode:
-    // visual "left" now moves backward (spine 7 -> spine 6)
+    // Override page-turn direction to LTR per-book while keeping vertical-rl writing mode:
+    // visual "left" now moves backward (spine 7 -> spine 6) and persists via saveLocalPosition.
     await engine.setPageTurnDirection("ltr");
     const lastSnap = snapshots[snapshots.length - 1];
     assert.equal(lastSnap?.effectiveDirection, "vertical-rl");
+    assert.equal(lastSnap?.pageTurnPref, "ltr");
     assert.equal(lastSnap?.effectivePageTurnDirection, "ltr");
+    assert.ok(savedTurns.includes("ltr"), "expected per-book pageTurnDirection to persist via saveLocalPosition");
     await engine.turnPageByVisualButton("left");
     assert.deepEqual(loadedSpines, [7, 6]);
     assert.equal(engine["spineIndex"], 6);
   } finally {
-    ipc.saveReaderSettings = origSaveSettings;
+    ipc.saveLocalPosition = origSavePos;
     engine["reflow"].cancel();
   }
 });
 
 test("multi-fragment TOC items in one spine select the matching/first fragment instead of the last", () => {
   const snapshots: Array<{ activeTocKey: string; tocItems: unknown[] }> = [];
-  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif", pageTurnDirection: "auto" }, {
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
     onSnapshot: (snap) => snapshots.push(snap),
     onWorksUpdated: () => {},
     onSettingsUpdated: () => {},
@@ -703,4 +709,164 @@ test("android/mobile invariant lint catches missing HUD overflow containment or 
     pluginKt: base.pluginKt.replace("fun getBatteryStatus", "fun removedBattery"),
   });
   assert.ok(missingBattery.some((e: string) => /getBatteryStatus/.test(e)));
+});
+
+test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode and avoids backward drift", async () => {
+  const snapshots: Array<{ currentPage?: number; canTurnPrev: boolean; fontSize: number }> = [];
+  const engine = new LocalReaderEngine({ fontSize: 20, fontFamily: "serif" }, {
+    onSnapshot: (snap) => snapshots.push(snap),
+    onWorksUpdated: () => {},
+    onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+
+  // Synthetic DOM for vertical-rl: pageStride=400, linePitch=40, contentScrollWidth=1000
+  // Anchor character sits on line 13 (center at 540px from content right -> exactOffset=520, rawPage=1, phase=120).
+  const vpState = { scrollLeft: 0 };
+  const vpRect = { left: 100, right: 500, top: 0, bottom: 600, width: 400, height: 600 };
+  const hingeState = { scrollLeft: 0, style: { visibility: "hidden" } };
+  const viewportEl = {
+    get scrollLeft() { return vpState.scrollLeft; },
+    set scrollLeft(v: number) { vpState.scrollLeft = v; },
+    getBoundingClientRect: () => vpRect,
+  } as unknown as HTMLElement;
+  const contentEl = {
+    querySelectorAll: () => [],
+    textContent: "",
+    // In vertical-rl, contentRect.right moves right by -scrollLeft
+    getBoundingClientRect: () => ({
+      left: vpRect.right - 1000 - vpState.scrollLeft,
+      right: vpRect.right - vpState.scrollLeft,
+      top: 0,
+      bottom: 600,
+      width: 1000,
+      height: 600,
+    }),
+  } as unknown as HTMLElement;
+
+  const origDocument = globalThis.document;
+  const origSaveSettings = ipc.saveReaderSettings;
+  const origSavePos = ipc.saveLocalPosition;
+  try {
+    (globalThis as unknown as { document: unknown }).document = {
+      createRange: () => ({
+        setStart: () => {},
+        setEnd: () => {},
+        getClientRects: () => [{
+          // Anchor on line 13: right edge at contentRect.right - 528, left edge at contentRect.right - 548 (center = 538)
+          left: (vpRect.right - vpState.scrollLeft) - 548,
+          right: (vpRect.right - vpState.scrollLeft) - 528,
+          top: 20,
+          bottom: 40,
+          width: 20,
+          height: 20,
+        }],
+        getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }),
+      }),
+    };
+    ipc.saveReaderSettings = async (next) => ({ settings: next }) as unknown as Awaited<ReturnType<typeof origSaveSettings>>;
+    ipc.saveLocalPosition = async () => [];
+
+    const loadedSpines: number[] = [];
+    Object.assign(engine, {
+      dom: { stageEl: {} as HTMLElement, viewportEl, contentEl, spineLineEl: {} as HTMLElement },
+      hingeViewport: hingeState as unknown as HTMLElement,
+      openResult: {
+        format: "epub",
+        source: { sourceId: "s-vrl", title: "vrl", url: "vrl.epub", directionPref: "vertical-rl", pageTurnDirection: "auto" },
+        work: {},
+        epub: {
+          spine: [
+            { index: 0, idref: "p0", href: "p0.xhtml", title: "ch0", charCount: 400, isImageOnly: false },
+            { index: 1, idref: "p1", href: "p1.xhtml", title: "ch1", charCount: 1000, isImageOnly: false },
+          ],
+          toc: [],
+        },
+      } as unknown as LocalBookOpenResult,
+      phase: "ready",
+      spineIndex: 1,
+      pairedSpineIndices: [1],
+      directionPref: "vertical-rl",
+      isPairedNow: true,
+      pageStride: 400,
+      linePitch: 40,
+      contentScrollWidth: 1000,
+      totalPages: 3,
+      currentPage: 1,
+      loadReflowableChapter: async (_pos: unknown, _last: boolean, _cur: unknown, nextSpine: number) => {
+        loadedSpines.push(nextSpine);
+        engine["spineIndex"] = nextSpine;
+        engine["pairedSpineIndices"] = [nextSpine];
+      },
+    });
+
+    // 1. Scroll to anchor on line 13 in paired mode (odd page index 1, phase 120):
+    //    must NOT snap back to even page 0, and must place line 13 at exact right edge (scrollLeft = -520).
+    engine["scrollToResolvedAnchor"]({
+      node: { data: "測試首行文字" } as unknown as Text,
+      offset: 0,
+      paragraphIndex: 3,
+      level: "exact-cfi",
+    });
+    assert.equal(engine["currentPage"], 2);
+    assert.equal(engine["linePhaseOffset"], 120);
+    assert.equal(vpState.scrollLeft, -520);
+    assert.equal(hingeState.scrollLeft, -920);
+    assert.equal(hingeState.style.visibility, "visible");
+
+    // 2. Turning backward from page 2 (zero-based 1) in paired mode (step=2 -> nextZero=-1)
+    //    resets linePhaseOffset=0 and goes to chapter start (page 1) instead of skipping to chapter 0!
+    engine["captureAndScheduleSave"] = () => {};
+    await engine.turnPageDelta(-1);
+    assert.deepEqual(loadedSpines, []);
+    assert.equal(engine["currentPage"], 1);
+    assert.equal(engine["linePhaseOffset"], 0);
+    assert.equal(vpState.scrollLeft, 0);
+
+    // 3. Turning backward again from chapter start (page 1, phase 0) now advances to previous chapter (spine 0).
+    await engine.turnPageDelta(-1);
+    assert.deepEqual(loadedSpines, [0]);
+
+    // 4. Repeated font-size adjustments preserve the original reflowOriginAnchor (no cumulative backward drift).
+    const originAnchor = {
+      paragraphIndex: 5,
+      charOffset: 12,
+      globalCharOffset: 120,
+      firstLineSnippet: "原讀處首行文字",
+      epubCfi: "epubcfi(/6/4!/4/2/1:12)",
+    };
+    engine["activeAnchor"] = originAnchor;
+    engine["reflowOriginAnchor"] = originAnchor;
+    engine["applyReflowLayout"] = () => {};
+    await engine.adjustFontSize(1);
+    await engine.adjustFontSize(1);
+    await engine.adjustFontSize(-1);
+    assert.deepEqual(engine["activeAnchor"], originAnchor);
+    assert.deepEqual(engine["reflowOriginAnchor"], originAnchor);
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = origDocument;
+    ipc.saveReaderSettings = origSaveSettings;
+    ipc.saveLocalPosition = origSavePos;
+    engine["reflow"].cancel();
+  }
+});
+
+test("mock sync schema version toggle and upgradeSyncSchemaV2 migration round-trip", async () => {
+  const targetId = "dir-mock-v2-test";
+  const v1State = await ipc.setSyncSchemaVersion(1, targetId);
+  assert.equal(v1State.schemaVersion, 1);
+  assert.equal(v1State.needsV2Migration, true);
+
+  const upgraded = await ipc.upgradeSyncSchemaV2({
+    targetId,
+    backend: "directory",
+    accountId: null,
+    directoryPath: null,
+  });
+  assert.equal(upgraded.migration.migratedFromVersion, 1);
+  assert.equal(upgraded.migration.schemaVersion, 2);
+  assert.ok(upgraded.migration.backupPath);
+  assert.equal(upgraded.state.schemaVersion, 2);
+  assert.equal(upgraded.state.needsV2Migration, false);
+  assert.ok(upgraded.settings.fontSize >= 14);
 });
