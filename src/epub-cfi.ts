@@ -1,5 +1,7 @@
 import type { ReadingDirection, SourcePosition } from "./types.ts";
 
+export const CHAPTER_IMAGES = ".chapter-body :is(img, svg):not(svg svg)";
+
 export interface AnchorCapture {
   paragraphIndex: number;
   charOffset: number;
@@ -8,7 +10,7 @@ export interface AnchorCapture {
   epubCfi: string;
 }
 
-export interface ResolvedAnchor {
+export type ResolvedAnchor = { image: Element; level: "exact-cfi" } | {
   node: Text;
   offset: number;
   paragraphIndex: number;
@@ -62,19 +64,22 @@ export function buildEpubCfi(
     }
   }
 
+  return `epubcfi(/6/${spineStep}!/4${elementPath(rootEl, parent)}/${textStep}:${Math.max(0, charOffset)})`;
+}
+
+function elementPath(rootEl: HTMLElement, element: Element): string {
   const steps: string[] = [];
-  let cur: HTMLElement | null = parent;
+  let cur: Element | null = element;
   while (cur && cur !== rootEl && cur.parentElement) {
     const p: HTMLElement = cur.parentElement;
-    const siblings = Array.from(p.children);
-    const idx = siblings.indexOf(cur);
-    const idAttr = cur.getAttribute("id");
+    const idx = Array.prototype.indexOf.call(p.children, cur);
+    const idAttr = cur.getAttribute("id")?.replace(/[[\]()^,;=]/g, "^$&");
     const stepNum = (idx + 1) * 2;
     steps.unshift(idAttr ? `/${stepNum}[${idAttr}]` : `/${stepNum}`);
     cur = p;
   }
 
-  return `epubcfi(/6/${spineStep}!/4${steps.join("")}/${textStep}:${Math.max(0, charOffset)})`;
+  return steps.join("");
 }
 
 export function parseEpubCfiSpineIndex(cfi?: string | null): number | null {
@@ -89,43 +94,41 @@ export function parseEpubCfiSpineIndex(cfi?: string | null): number | null {
 export function resolveEpubCfi(
   cfi: string,
   rootEl: HTMLElement,
-): { spineIndex: number; node: Text; offset: number } | null {
-  const m = /^epubcfi\(\/6\/(\d+)!([^:)]+)(?::(\d+))?\)$/.exec(cfi.trim());
+): { spineIndex: number; node: Text; offset: number } | { spineIndex: number; image: Element } | null {
+  const m = /^epubcfi\(\/6\/(\d+)!(.+)\)$/s.exec(cfi.trim());
   if (!m) return null;
   const spineStep = Number.parseInt(m[1], 10);
   const spineIndex = Math.max(0, Math.floor(spineStep / 2) - 1);
-  let path = m[2];
-  const charOffset = m[3] ? Number.parseInt(m[3], 10) : 0;
+  const path = m[2].replace(/^\/4(?=\/)/, "");
+  // Text steps are odd. Older text positions may also carry an explicit offset on an even step.
+  const tail = /\/(\d+)(?::(\d+))?$/.exec(path);
+  const textStep = tail && (Number(tail[1]) % 2 === 1 || tail[2] !== undefined) ? tail : null;
+  const elements = textStep ? path.slice(0, textStep.index) : path;
 
-  if (path.startsWith("/4")) {
-    path = path.slice(2);
-  }
-  const segs = path.split("/").filter(Boolean);
-  if (segs.length === 0) return null;
-
-  let cur: Element = rootEl;
-  for (let i = 0; i < segs.length - 1; i++) {
-    const seg = segs[i];
-    const segMatch = /^(\d+)(?:\[([^\]]+)\])?$/.exec(seg);
-    if (!segMatch) return null;
-    const step = Number.parseInt(segMatch[1], 10);
-    const targetId = segMatch[2];
-    if (targetId) {
-      const byId = rootEl.querySelector(`[id="${CSS.escape(targetId)}"]`);
-      if (byId) {
-        cur = byId;
-        continue;
-      }
-    }
-    const elemIdx = Math.floor(step / 2) - 1;
-    const child = cur.children[elemIdx];
-    if (!child) return null;
+  // Consume escaped assertions before trying the literal IDs written by older versions.
+  const segment = /\/(\d+)(?:\[((?:\^.|[^[\]^])+|.+?)\])?(?=\/|$)/sy;
+  let cur: Element | null = rootEl;
+  while (segment.lastIndex < elements.length) {
+    const match = segment.exec(elements);
+    if (!match) return null;
+    const step = Number(match[1]);
+    if (step < 2 || step % 2 !== 0) return null;
+    const child: Element | null = cur?.children[step / 2 - 1] ?? null;
+    const assertion = match[2];
     cur = child;
+    if (assertion) {
+      const id = assertion.replace(/\^([[\]()^,;=])/g, "$1");
+      const byId = (value: string): Element | null =>
+        child?.id === value ? child : rootEl.querySelector("#" + CSS.escape(value));
+      cur = byId(id) ?? (id !== assertion ? byId(assertion) : null);
+      if (!cur && textStep) cur = child;
+    }
   }
+  if (!cur) return null;
+  if (!textStep) return cur.matches(CHAPTER_IMAGES) ? { spineIndex, image: cur } : null;
 
-  const lastSeg = /^(\d+)/.exec(segs[segs.length - 1]);
-  if (!lastSeg) return null;
-  const lastStep = Number.parseInt(lastSeg[1], 10);
+  const lastStep = Number(textStep[1]);
+  const charOffset = Number(textStep[2] ?? 0);
   if (lastStep % 2 === 1) {
     const targetElemIndex = Math.floor((lastStep - 1) / 2);
     let elemCount = 0;
@@ -170,8 +173,21 @@ export function captureFirstVisibleAnchor(
   const vpBottom = vp.bottom - pad;
   const vpMidX = (vp.left + vp.right) / 2;
 
+  function visibleImage(leadingOnly = false): AnchorCapture | null {
+    for (const image of contentEl.querySelectorAll<HTMLImageElement | SVGSVGElement>(CHAPTER_IMAGES)) {
+      const r = image.getBoundingClientRect();
+      const right = r.right - (parseFloat(image.style.paddingRight) || 0);
+      const left = r.left + (parseFloat(image.style.paddingLeft) || 0);
+      if (leadingOnly && (direction === "vertical-rl" ? right <= vpMidX : left >= vpMidX)) continue;
+      if (right > vpLeft && left < vpRight && r.bottom > vpTop && r.top < vpBottom) {
+        return { paragraphIndex: 0, charOffset: 0, globalCharOffset: 0, firstLineSnippet: "",
+          epubCfi: `epubcfi(/6/${(spineIndex + 1) * 2}!/4${elementPath(contentEl, image)})` };
+      }
+    }
+    return null;
+  }
   const paragraphs = getBodyParagraphs(contentEl);
-  if (paragraphs.length === 0) return null;
+  if (paragraphs.length === 0) return visibleImage();
 
   const cs = window.getComputedStyle(contentEl);
   const fontSize = Number.parseFloat(cs.fontSize || "18") || 18;
@@ -186,7 +202,7 @@ export function captureFirstVisibleAnchor(
       visibleParas.push({ idx: i, el, rect: r });
     }
   }
-  if (visibleParas.length === 0) return null;
+  if (visibleParas.length === 0) return visibleImage();
 
   const range = document.createRange();
   let bestScore: {
@@ -273,7 +289,11 @@ export function captureFirstVisibleAnchor(
     }
   }
 
-  if (!bestScore) return null;
+  if (!bestScore) return visibleImage();
+  if (bestScore.pageBucket > 0) {
+    const image = visibleImage(true);
+    if (image) return image;
+  }
 
   const fullParaText = bestScore.paraEl.textContent ?? "";
   const tail = fullParaText.slice(bestScore.paraOffset).replace(/\s+/g, " ").trim();
@@ -297,14 +317,18 @@ export function findAnchorNode(
   position: SourcePosition,
   preferSnippetVerification: boolean,
 ): ResolvedAnchor | null {
+  const resolved = position.epubCfi ? resolveEpubCfi(position.epubCfi, contentEl) : null;
+  if (resolved && "image" in resolved) return { image: resolved.image, level: "exact-cfi" };
   const paragraphs = getBodyParagraphs(contentEl);
   if (paragraphs.length === 0) return null;
 
   const snippetNeedle = (position.firstLineSnippet ?? "").replace(/\s+/g, "").slice(0, 12);
 
-  if (position.epubCfi && !preferSnippetVerification) {
-    const resolved = resolveEpubCfi(position.epubCfi, contentEl);
-    if (resolved) {
+  if (resolved) {
+    if (
+      !preferSnippetVerification || !snippetNeedle ||
+      resolved.node.data.slice(resolved.offset).replace(/\s+/g, "").startsWith(snippetNeedle.slice(0, 6))
+    ) {
       const pIdx = paragraphs.findIndex((p) => p.contains(resolved.node));
       return {
         node: resolved.node,
@@ -312,22 +336,6 @@ export function findAnchorNode(
         paragraphIndex: pIdx >= 0 ? pIdx : position.paragraphIndex ?? 0,
         level: "exact-cfi",
       };
-    }
-  }
-
-  if (position.epubCfi && preferSnippetVerification) {
-    const resolved = resolveEpubCfi(position.epubCfi, contentEl);
-    if (resolved) {
-      const after = resolved.node.data.slice(resolved.offset).replace(/\s+/g, "");
-      if (!snippetNeedle || after.startsWith(snippetNeedle.slice(0, 6))) {
-        const pIdx = paragraphs.findIndex((p) => p.contains(resolved.node));
-        return {
-          node: resolved.node,
-          offset: resolved.offset,
-          paragraphIndex: pIdx >= 0 ? pIdx : position.paragraphIndex ?? 0,
-          level: "exact-cfi",
-        };
-      }
     }
   }
 
