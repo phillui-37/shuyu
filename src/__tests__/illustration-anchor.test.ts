@@ -172,7 +172,7 @@ test("reopening preserves the text CFI and aligns pending illustrations across m
     createElement: () => body,
     createRange: () => ({
       setStart() {}, setEnd() {},
-      // The wide character's leading edge is at 245px. Its 2px inset gives a phase of 243px.
+      // The wide character's leading edge is at 245px, giving an exact phase of 245px.
       getClientRects: () => [{ right: right() - 245, left: right() - 315 }],
     }),
   };
@@ -190,8 +190,8 @@ test("reopening preserves the text CFI and aligns pending illustrations across m
     const saved = { epubCfi: "epubcfi(/6/2!/4/2/2/1:60)", charOffset: 60 } as SourcePosition;
     await engine["loadReflowableChapter"](saved, false);
     assert.ok(classes.has("reader-image-pending"));
-    assert.equal(viewportEl.scrollLeft, -243);
-    assert.equal(image.style.paddingRight, "243px");
+    assert.equal(viewportEl.scrollLeft, -245);
+    assert.equal(image.style.paddingRight, "245px");
     assert.equal(writes[0].charOffset, 60);
     assert.equal(writes[0].epubCfi, saved.epubCfi);
 
@@ -200,8 +200,8 @@ test("reopening preserves the text CFI and aligns pending illustrations across m
     await reflow;
     assert.equal(classes.has("reader-image-pending"), false);
     assert.equal(image.style.paddingRight, "0px");
-    assert.equal(image.style.paddingLeft, "2px");
-    assert.equal(viewportEl.scrollLeft, -243);
+    assert.equal(image.style.paddingLeft, "4px");
+    assert.equal(viewportEl.scrollLeft, -245);
     assert.equal(engine["buildCurrentSourcePosition"]()?.epubCfi, saved.epubCfi);
   });
 });
