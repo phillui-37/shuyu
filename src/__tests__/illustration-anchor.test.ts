@@ -132,7 +132,7 @@ test("a leading illustration takes precedence over text on the second page", () 
   });
 });
 
-test("reopening keeps the text CFI until a pending illustration fits before the page edge", () => {
+test("reopening preserves the text CFI and aligns pending illustrations across media settlement", () => {
   const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
     onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
     isToolsDialogOpen: () => false,
@@ -145,8 +145,12 @@ test("reopening keeps the text CFI until a pending illustration fits before the 
   const right = () => 350 - viewportEl.scrollLeft;
   const classes = new Set<string>();
   const image = Object.assign(new EventTarget(), {
-    localName: "img", complete: false, style: { paddingLeft: "" },
-    classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name) },
+    localName: "img", complete: false, style: { paddingRight: "", paddingLeft: "", display: "" },
+    classList: {
+      add: (name: string) => classes.add(name),
+      remove: (name: string) => classes.delete(name),
+      contains: (name: string) => classes.has(name),
+    },
     getBoundingClientRect: () => ({
       right: right() - 350, height: 400,
       width: image.complete ? 241 + (parseFloat(image.style.paddingLeft) || 0) : 350,
@@ -186,7 +190,8 @@ test("reopening keeps the text CFI until a pending illustration fits before the 
     const saved = { epubCfi: "epubcfi(/6/2!/4/2/2/1:60)", charOffset: 60 } as SourcePosition;
     await engine["loadReflowableChapter"](saved, false);
     assert.ok(classes.has("reader-image-pending"));
-    assert.equal(viewportEl.scrollLeft, 0);
+    assert.equal(viewportEl.scrollLeft, -243);
+    assert.equal(image.style.paddingRight, "243px");
     assert.equal(writes[0].charOffset, 60);
     assert.equal(writes[0].epubCfi, saved.epubCfi);
 
@@ -194,7 +199,8 @@ test("reopening keeps the text CFI until a pending illustration fits before the 
     image.dispatchEvent(new Event("load"));
     await reflow;
     assert.equal(classes.has("reader-image-pending"), false);
-    assert.equal(image.style.paddingLeft, "4px");
+    assert.equal(image.style.paddingRight, "0px");
+    assert.equal(image.style.paddingLeft, "2px");
     assert.equal(viewportEl.scrollLeft, -243);
     assert.equal(engine["buildCurrentSourcePosition"]()?.epubCfi, saved.epubCfi);
   });

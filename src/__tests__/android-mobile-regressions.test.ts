@@ -17,6 +17,7 @@ import {
   visualSideToDelta,
 } from "../reader/readerGestures.ts";
 import { ipc } from "../ipc.ts";
+import { BookPaginationModel } from "../pagination.ts";
 import type { LocalBookOpenResult } from "../types.ts";
 
 const repoRoot = process.cwd();
@@ -241,6 +242,12 @@ test("mixed EPUB media use single-page bounds before image decoding and avoid co
   assert.match(pending, /width:\s*var\(--page-width\)/);
   assert.match(pending, /height:\s*var\(--page-height\)/);
   assert.match(pending, /object-fit:\s*scale-down/);
+  const vrlHeading = stylesCss.match(/\.local-content\[data-dir="vertical-rl"\] \.chapter-body :is\(h1, h2, h3, h4, h5, h6\)\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(vrlHeading, /line-height:\s*var\(--line-pitch/);
+  assert.match(vrlHeading, /margin:\s*0 0 0 var\(--line-pitch/);
+  const vrlHr = stylesCss.match(/\.local-content\[data-dir="vertical-rl"\] \.chapter-body hr\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(vrlHr, /width:\s*var\(--line-pitch/);
+  assert.match(vrlHr, /margin:\s*0/);
 });
 
 test("mixed EPUB illustrations stay on one page and keep the following vertical lines aligned", () => {
@@ -322,6 +329,150 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   assert.equal(contentEl.style.px("--page-width"), 350); // excludes the 36px column gap
   assert.equal(glyph.style.display, "inline");
   assert.deepEqual(gaps(), [[0, 0], [0, 0], [0, 0]]);
+});
+
+test("vertical-rl image pagination tolerates subpixel boundaries and compensates earlier-illustration phase shifts", () => {
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  class Style extends Map<string, string> {
+    setProperty(name: string, value: string) { this.set(name, value); }
+    removeProperty(name: string) { this.delete(name); }
+  }
+  const subpixelImages = [
+    { offset: 350.02, width: 350, id: "near-after" },
+    { offset: 699.98, width: 350, id: "near-before" },
+  ].map(({ offset, width, id }) => ({
+    localName: "svg",
+    style: { paddingRight: "", paddingLeft: "", display: "" },
+    getAttribute: (name: string) => name === "id" ? id : null,
+    getBoundingClientRect: () => ({ right: 1000 - offset, width, height: 400 }),
+  }));
+  const contentEl = {
+    dataset: {} as Record<string, string>,
+    style: new Style(),
+    querySelectorAll: () => subpixelImages,
+    getBoundingClientRect: () => ({ right: 1000 }),
+    get scrollWidth() { return 1050; },
+  };
+  Object.assign(engine, {
+    openResult: { format: "epub", source: {} },
+    currentChapter: { isImageOnly: false },
+    spreadLayout: () => ({ paired: true, segmented: false }),
+    dom: {
+      stageEl: { clientWidth: 800, clientHeight: 600, getBoundingClientRect: () => ({ left: 0, right: 800 }) },
+      viewportEl: { dataset: {}, style: new Style(), scrollLeft: 0, getBoundingClientRect: () => ({ left: 0, right: 700 }) },
+      spineLineEl: { style: {} },
+      contentEl,
+    },
+  });
+  engine["applyReflowLayout"]();
+  assert.equal(Number.parseFloat(subpixelImages[0].style.paddingRight), 0);
+  assert.equal(Number.parseFloat(subpixelImages[0].style.paddingLeft), 0);
+  assert.ok(Number.parseFloat(subpixelImages[1].style.paddingRight) < 0.5);
+  assert.equal(Number.parseFloat(subpixelImages[1].style.paddingLeft), 0);
+
+  const nearPageOne = {
+    localName: "svg",
+    style: { paddingRight: "0px", paddingLeft: "0px", display: "" },
+    getBoundingClientRect: () => ({ right: 1000 - 349.99, width: 350, height: 400 }),
+  } as unknown as Element;
+  assert.equal(engine["elementPage"](nearPageOne), 1);
+
+  engine["linePhaseOffset"] = 105;
+  engine["scrollToResolvedAnchor"]({ image: nearPageOne, level: "exact-cfi" });
+  assert.equal(engine["linePhaseOffset"], 0);
+  assert.equal(engine["currentPage"], 2);
+
+  const phaseEngine = new LocalReaderEngine({ fontSize: 21, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const earlierImg = {
+    localName: "svg",
+    style: { paddingRight: "0px", paddingLeft: "0px", display: "" },
+    getBoundingClientRect: () => ({
+      right: 2000 - 200,
+      width: 273 + (Number.parseFloat(earlierImg.style.paddingRight) || 0) + (Number.parseFloat(earlierImg.style.paddingLeft) || 0),
+      height: 500,
+    }),
+  };
+  const baseWidth = 6 * 273;
+  let phaseScrollLeft = 0;
+  const phaseContentStyle = { minWidth: `${8 * 273}px`, setProperty() {} };
+  const phaseContentEl = {
+    style: phaseContentStyle,
+    querySelectorAll: () => [earlierImg],
+    getBoundingClientRect: () => ({ right: 2000 }),
+    get scrollWidth() {
+      const minW = Number.parseFloat(phaseContentStyle.minWidth) || 0;
+      const pad = (Number.parseFloat(earlierImg.style.paddingRight) || 0) + (Number.parseFloat(earlierImg.style.paddingLeft) || 0);
+      return Math.max(minW, baseWidth + pad);
+    },
+  };
+  const origDoc = globalThis.document;
+  try {
+    (globalThis as unknown as { document: unknown }).document = {
+      createRange: () => ({
+        setStart() {},
+        setEnd() {},
+        getClientRects: () => {
+          const pad = (Number.parseFloat(earlierImg.style.paddingRight) || 0) + (Number.parseFloat(earlierImg.style.paddingLeft) || 0);
+          const colStart = 200 + 273 + pad + 234;
+          return [{ right: 2000 - colStart, left: 2000 - colStart - 21, top: 10, bottom: 31, width: 21, height: 21 }];
+        },
+        getBoundingClientRect: () => ({ right: 0, left: 0, top: 0, bottom: 0, width: 0, height: 0 }),
+      }),
+    };
+    const phasePagination = new BookPaginationModel([{ index: 0, charCount: 4000, isImageOnly: false }]);
+    phasePagination.recordMeasuredPages(0, 4);
+    Object.assign(phaseEngine, {
+      openResult: { format: "epub", source: {} },
+      currentChapter: { isImageOnly: false },
+      directionPref: "vertical-rl",
+      isPairedNow: true,
+      pageStride: 273,
+      lastPageH: 500,
+      linePitch: 39,
+      contentScrollWidth: baseWidth,
+      totalPages: 6,
+      pagination: phasePagination,
+      dom: {
+        stageEl: { clientWidth: 656, clientHeight: 728 },
+        viewportEl: {
+          style: { removeProperty() {}, setProperty() {} },
+          get scrollLeft() { return phaseScrollLeft; },
+          set scrollLeft(v: number) { phaseScrollLeft = v; },
+          getBoundingClientRect: () => ({ left: 55, right: 601 }),
+        },
+        contentEl: phaseContentEl,
+        spineLineEl: { style: {} },
+      },
+    });
+    phaseEngine["linePhaseOffset"] = 0;
+    phaseEngine["refreshVerticalScrollMetrics"]();
+    assert.equal(phaseEngine["totalPages"], 6);
+    assert.equal(phasePagination.getBookPageRange(0, 1, 1).bookTotalPages, 6);
+
+    earlierImg.style.paddingRight = "73px";
+    phaseEngine["scrollToResolvedAnchor"]({
+      node: { data: "正文" } as unknown as Text,
+      offset: 0,
+      paragraphIndex: 1,
+      level: "exact-cfi",
+    });
+    const activePhase = phaseEngine["linePhaseOffset"];
+    const finalPad = (Number.parseFloat(earlierImg.style.paddingRight) || 0) + (Number.parseFloat(earlierImg.style.paddingLeft) || 0);
+    const finalAnchorOffset = 200 + 273 + finalPad + 234;
+    const residual = (((finalAnchorOffset - activePhase) % 273) + 273) % 273;
+    assert.ok(residual < 0.5 || 273 - residual < 0.5, `Expected 0 residual, got ${residual}`);
+    const imgStart = 200 + (Number.parseFloat(earlierImg.style.paddingRight) || 0);
+    const imgResidual = (((imgStart - activePhase) % 273) + 273) % 273;
+    assert.ok(imgResidual < 0.5 || 273 - imgResidual < 0.5, `Expected 0 img residual, got ${imgResidual}`);
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = origDoc;
+  }
 });
 
 test("resolveNextPageIndicator places '<' on left edge for RTL (vertical-rl) and '>' on right edge for LTR (horizontal-tb)", () => {
@@ -826,8 +977,8 @@ test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode a
   } as unknown as HTMLElement;
   const illustration = {
     localName: "img",
-    style: { paddingRight: "40px" },
-    getBoundingClientRect: () => ({ right: vpRect.right - vpState.scrollLeft - 760, width: 240 }),
+    style: { paddingRight: "40px", paddingLeft: "", display: "" },
+    getBoundingClientRect: () => ({ right: vpRect.right - vpState.scrollLeft - 760, width: 240, height: 400 }),
   };
   const illustrations = [illustration];
   const contentEl = {
@@ -907,29 +1058,29 @@ test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode a
       paragraphIndex: 3,
       level: "exact-cfi" as const,
     };
-    // A 120px shift would cut the illustration on the following page at 920px.
-    engine["scrollToResolvedAnchor"](anchor);
-    assert.equal(vpState.scrollLeft, -400);
-    assert.equal(hingeState.scrollLeft, -800);
-    illustrations.pop();
-
     // 1. Scroll to anchor on line 13 in paired mode (odd page index 1, phase 120):
-    //    must NOT snap back to even page 0, and must place line 13 at exact right edge (scrollLeft = -520).
+    //    must keep phase=120 (scrollLeft = -520) AND re-pad the illustration relative to phase=120
+    //    so its artwork starts cleanly at 920 = 2*400 + 120 (paddingRight = 160px) instead of splitting.
     engine["scrollToResolvedAnchor"](anchor);
     assert.equal(engine["currentPage"], 2);
     assert.equal(engine["linePhaseOffset"], 120);
     assert.equal(vpState.scrollLeft, -520);
     assert.equal(hingeState.scrollLeft, -920);
     assert.equal(hingeState.style.visibility, "visible");
+    assert.equal(Number.parseFloat(illustration.style.paddingRight), 160);
+    assert.equal(Number.parseFloat(illustration.style.paddingLeft), 0);
 
     // 2. Turning backward from page 2 (zero-based 1) in paired mode (step=2 -> nextZero=-1)
-    //    resets linePhaseOffset=0 and goes to chapter start (page 1) instead of skipping to chapter 0!
+    //    resets linePhaseOffset=0, recalculates illustration padding back to phase=0 (40px -> 800),
+    //    and goes to chapter start (page 1) instead of skipping to chapter 0!
     engine["captureAndScheduleSave"] = () => {};
     await engine.turnPageDelta(-1);
     assert.deepEqual(loadedSpines, []);
     assert.equal(engine["currentPage"], 1);
     assert.equal(engine["linePhaseOffset"], 0);
     assert.equal(vpState.scrollLeft, 0);
+    assert.equal(Number.parseFloat(illustration.style.paddingRight), 40);
+    illustrations.length = 0;
 
     // 3. Turning backward again from chapter start (page 1, phase 0) now advances to previous chapter (spine 0).
     await engine.turnPageDelta(-1);

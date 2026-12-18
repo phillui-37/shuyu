@@ -661,6 +661,27 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   margin: 0;
   text-indent: 1em;
 }
+.local-content[data-dir="vertical-rl"] .chapter-body :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0 0 0 var(--line-pitch, 35px);
+  padding: 0;
+  font-size: 1.28em;
+  line-height: var(--line-pitch, 35px);
+}
+.local-content[data-dir="vertical-rl"] .chapter-body hr {
+  box-sizing: border-box;
+  border: 0;
+  width: var(--line-pitch, 35px);
+  height: auto;
+  margin: 0;
+  padding: 0;
+  background: linear-gradient(
+    to right,
+    transparent calc(50% - 0.5px),
+    var(--rule) calc(50% - 0.5px),
+    var(--rule) calc(50% + 0.5px),
+    transparent calc(50% + 0.5px)
+  );
+}
 .local-content img,
 .local-content svg {
   max-width: 100%;
