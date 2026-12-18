@@ -2,6 +2,7 @@ import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import { renderPdfPageThumbnail, workCoverSrc } from "../coverThumbnail.ts";
 import {
   captureFirstVisibleAnchor,
+  CHAPTER_IMAGES,
   findAnchorNode,
   parseEpubCfiSpineIndex,
   type AnchorCapture,
@@ -91,11 +92,9 @@ export function normalizeSvgIllustration(root: ParentNode): void {
   }
 }
 
-const CHAPTER_IMAGES = ".chapter-body :is(img, svg):not(svg svg)";
-
-function imageLeadingSpace(element: Element): number {
+function imagePadding(element: Element, side: "paddingRight" | "paddingLeft"): number {
   if (element.localName !== "img" && element.localName !== "svg") return 0;
-  return Number.parseFloat((element as HTMLImageElement | SVGSVGElement).style.paddingRight) || 0;
+  return Number.parseFloat((element as HTMLImageElement | SVGSVGElement).style[side]) || 0;
 }
 
 function layoutChapterImages(content: HTMLElement, pageWidth: number, pageHeight: number, linePitch: number): void {
@@ -1401,8 +1400,9 @@ export class LocalReaderEngine {
     const contentRect = contentEl.getBoundingClientRect();
     const dir = this.effectiveDirection();
     if (dir === "vertical-rl") {
-      const distFromRight = Math.max(0, contentRect.right - targetRect.right + imageLeadingSpace(target) - this.linePhaseOffset);
-      return Math.max(0, Math.floor(distFromRight / this.pageStride));
+      const distFromRight = Math.max(0, contentRect.right - targetRect.right + imagePadding(target, "paddingRight"));
+      // A negative index points into the chapter start hidden by the active line offset.
+      return Math.floor((distFromRight - this.linePhaseOffset) / this.pageStride);
     }
     const distFromLeft = Math.max(0, targetRect.left - contentRect.left);
     return Math.max(0, Math.floor(distFromLeft / this.pageStride));
@@ -1451,9 +1451,10 @@ export class LocalReaderEngine {
       // Keep the anchor on its original page if that shift would split an image.
       const cutsImage = phase > 0 && Array.from(contentEl.querySelectorAll(CHAPTER_IMAGES)).some((image) => {
         const rect = image.getBoundingClientRect();
-        const before = imageLeadingSpace(image);
+        const before = imagePadding(image, "paddingRight");
+        const after = imagePadding(image, "paddingLeft");
         const start = (contentRect.right - rect.right + before) % this.pageStride;
-        return start < phase && phase < start + rect.width - before;
+        return start < phase && phase < start + rect.width - before - after;
       });
       this.linePhaseOffset = cutsImage ? 0 : phase;
       if (this.contentScrollWidth > 0) {
@@ -1478,6 +1479,12 @@ export class LocalReaderEngine {
   private scrollToPageIndex(pageIdxZeroBased: number): void {
     if (!this.dom) return;
     const { viewportEl, contentEl } = this.dom;
+    if (pageIdxZeroBased < 0 && this.linePhaseOffset > 0) {
+      this.linePhaseOffset = 0;
+      if (this.contentScrollWidth > 0) {
+        this.totalPages = Math.max(1, Math.ceil(this.contentScrollWidth / this.pageStride));
+      }
+    }
     const clampedPage = Math.max(0, Math.min(this.totalPages - 1, pageIdxZeroBased));
     const alignedPage = clampedPage;
     const dir = this.effectiveDirection();
@@ -1600,13 +1607,7 @@ export class LocalReaderEngine {
 
     if (nextZero < 0) {
       if (curZero > 0 || this.linePhaseOffset > 0) {
-        if (this.linePhaseOffset > 0) {
-          this.linePhaseOffset = 0;
-          if (this.contentScrollWidth > 0 && this.effectiveDirection() === "vertical-rl") {
-            this.totalPages = Math.max(1, Math.ceil(this.contentScrollWidth / this.pageStride));
-          }
-        }
-        this.scrollToPageIndex(0);
+        this.scrollToPageIndex(nextZero);
         this.captureAndScheduleSave(false);
         return;
       }

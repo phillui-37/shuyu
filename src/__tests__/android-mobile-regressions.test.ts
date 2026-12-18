@@ -263,6 +263,7 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   const glyph = {
     localName: "img",
     style: { paddingRight: "", paddingLeft: "", display: "" },
+    getAttribute: () => "first",
     getBoundingClientRect: () => ({ right: 795, width: 19, height: 19 }),
   };
   const gaps = () => images.map(({ style }) => [
@@ -271,10 +272,14 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   const contentEl = {
     dataset: {}, style: new Style(),
     querySelectorAll: (selector: string) => selector.startsWith("[id]")
-      ? [...images, { localName: "figure", textContent: "Plate caption", getAttribute: () => "plate", querySelector: () => images[0] }]
+      ? [glyph, ...images, { localName: "figure", textContent: "Plate caption", getAttribute: () => "plate", querySelector: () => images[0] }]
       : [...images, glyph],
     getBoundingClientRect: () => ({ right: 800 }),
     get scrollWidth() { return 941 + gaps().flat().reduce((sum, gap) => sum + gap, 0); },
+  };
+  const viewportEl = {
+    dataset: {}, style: new Style(), scrollLeft: 0,
+    getBoundingClientRect: () => ({ right: 800 }),
   };
   let paired = true;
   Object.assign(engine, {
@@ -283,7 +288,7 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
     spreadLayout: () => ({ paired, segmented: false }),
     dom: {
       stageEl: { clientWidth: 800, clientHeight: 600, getBoundingClientRect: () => ({ left: 0, right: 800 }) },
-      viewportEl: { dataset: {}, style: new Style() }, spineLineEl: { style: {} }, contentEl,
+      viewportEl, spineLineEl: { style: {} }, contentEl,
     },
   });
   engine["applyReflowLayout"]();
@@ -299,6 +304,11 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   assert.equal(engine["getFragmentPageZeroBased"]("plate"), 1);
   engine["linePhaseOffset"] = 140;
   assert.equal(engine["getFragmentPageZeroBased"]("plate"), 0);
+  engine["totalPages"] = 3;
+  assert.equal(engine["scrollToFragment"]("first"), true);
+  assert.equal(viewportEl.scrollLeft, 0);
+  assert.equal(engine["linePhaseOffset"], 0);
+  assert.equal(engine["totalPages"], 4);
 
   // The same chapter reflows to a single page. Only the line alignment gap remains.
   paired = false;
@@ -821,6 +831,7 @@ test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode a
   };
   const illustrations = [illustration];
   const contentEl = {
+    children: illustrations,
     querySelectorAll: () => illustrations,
     textContent: "",
     // In vertical-rl, contentRect.right moves right by -scrollLeft
