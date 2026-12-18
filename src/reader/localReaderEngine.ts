@@ -2,6 +2,7 @@ import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import { renderPdfPageThumbnail, workCoverSrc } from "../coverThumbnail.ts";
 import {
   captureFirstVisibleAnchor,
+  CHAPTER_IMAGES,
   findAnchorNode,
   parseEpubCfiSpineIndex,
   type AnchorCapture,
@@ -89,6 +90,73 @@ export function normalizeSvgIllustration(root: ParentNode): void {
       svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
     }
   }
+}
+
+function imagePadding(element: Element, side: "paddingRight" | "paddingLeft"): number {
+  if (element.localName !== "img" && element.localName !== "svg") return 0;
+  return Number.parseFloat((element as HTMLImageElement | SVGSVGElement).style[side]) || 0;
+}
+
+function layoutChapterImages(
+  content: HTMLElement,
+  pageWidth: number,
+  pageHeight: number,
+  linePitch: number,
+  isVerticalRl: boolean,
+  phaseOffset = 0,
+  startIndex = 0,
+): boolean {
+  const images = Array.from(content.querySelectorAll<HTMLImageElement | SVGSVGElement>(CHAPTER_IMAGES));
+  if (!images.length) return false;
+  content.style?.setProperty?.("--page-width", `${pageWidth}px`);
+  content.style?.setProperty?.("--page-height", `${pageHeight}px`);
+  for (let i = startIndex; i < images.length; i++) {
+    images[i].style.paddingRight = "";
+    images[i].style.paddingLeft = "";
+  }
+  // EPUBs also use small images for individual characters within a line.
+  const inline = images.map((image, i) => {
+    if (i < startIndex) return image.style.display === "inline";
+    const { width, height } = image.getBoundingClientRect();
+    return width > 0 && height > 0 && width <= linePitch && height <= linePitch;
+  });
+  images.forEach((image, index) => {
+    if (index < startIndex) return;
+    if (inline[index]) image.style.display = "inline";
+    else if (image.style.display === "inline") image.style.display = "";
+  });
+  if (!isVerticalRl) return false;
+
+  // Vertical pages are windows into one continuous strip shifted by phaseOffset.
+  // Read the unpadded positions together, then account for space added by earlier images.
+  const right = content.getBoundingClientRect().right;
+  const rects = images.map((image) => image.getBoundingClientRect());
+  let added = 0;
+  const eps = 0.5;
+  let adjusted = false;
+  images.forEach((image, index) => {
+    if (index < startIndex) return;
+    const rect = rects[index];
+    if (inline[index] || !rect.width) return;
+    const start = Math.max(0, right - rect.right + added);
+    const offsetInPage = (((start - phaseOffset) % pageWidth) + pageWidth) % pageWidth;
+    const nearNextPage = pageWidth - offsetInPage < eps;
+    const atPageStart = offsetInPage < eps || nearNextPage;
+    const remaining = atPageStart ? pageWidth : pageWidth - offsetInPage;
+    const before = rect.width > remaining + eps
+      ? remaining
+      : (nearNextPage ? pageWidth - offsetInPage : 0);
+    const end = start + before + rect.width;
+    const offsetInLine = (((end - phaseOffset) % linePitch) + linePitch) % linePitch;
+    const after = offsetInLine < eps ? 0 : linePitch - offsetInLine;
+    // Content-box padding keeps the artwork intact and cannot collapse with
+    // paragraph margins. The next line starts on the active pitch grid.
+    image.style.paddingRight = `${before}px`;
+    image.style.paddingLeft = `${after}px`;
+    added += before + after;
+    adjusted = true;
+  });
+  return adjusted;
 }
 
 export type SpreadPref = "auto" | "single" | "paired";
@@ -186,6 +254,7 @@ export class LocalReaderEngine {
   private pdfRenderToken = 0;
 
   private pageStride = 400;
+  private lastPageH = 500;
   private linePitch = 35;
   private linePhaseOffset = 0;
   private contentScrollWidth = 0;
@@ -202,6 +271,7 @@ export class LocalReaderEngine {
   private hingeViewport: HTMLElement | null = null;
   private chapterLoadGeneration = 0;
   private pendingChapterLoad: Promise<void> | undefined;
+  private pendingImageLayout = false;
   private pendingResizeAfterLoad = false;
   private readonly saves = createLifecycleSaveCoordinator(
     async (payload: {
@@ -248,6 +318,7 @@ export class LocalReaderEngine {
     this.reflow.clearTurns();
     this.chapterLoadGeneration++;
     this.pendingChapterLoad = undefined;
+    this.pendingImageLayout = false;
     this.pendingResizeAfterLoad = false;
     this.destroyed = false;
     this.phase = "loading";
@@ -309,6 +380,7 @@ export class LocalReaderEngine {
     this.reflow.clearTurns();
     this.chapterLoadGeneration++;
     this.pendingChapterLoad = undefined;
+    this.pendingImageLayout = false;
     this.pendingResizeAfterLoad = false;
     this.hingeViewport?.remove();
     window.clearTimeout(this.saveTimer);
@@ -926,9 +998,11 @@ export class LocalReaderEngine {
     ).finally(() => {
       if (this.pendingChapterLoad !== load) return;
       this.pendingChapterLoad = undefined;
-      if (this.pendingResizeAfterLoad && !this.destroyed) {
+      if ((this.pendingResizeAfterLoad || this.pendingImageLayout) && !this.destroyed) {
+        const chapterOnly = !this.pendingResizeAfterLoad;
+        this.pendingImageLayout = false;
         this.pendingResizeAfterLoad = false;
-        void this.handleReflowResize().catch(console.error);
+        void this.handleReflowResize(chapterOnly).catch(console.error);
       }
     });
     this.pendingChapterLoad = load;
@@ -1005,7 +1079,19 @@ export class LocalReaderEngine {
         wrap.className = chapter.isImageOnly ? "epub-image-single" : "chapter-body";
         wrap.dataset.chapterHref = chapter.href;
         wrap.innerHTML = chapter.html;
-        if (chapter.isImageOnly) normalizeSvgIllustration(wrap);
+        normalizeSvgIllustration(wrap);
+        if (!chapter.isImageOnly) {
+          for (const image of wrap.querySelectorAll("img")) {
+            if (image.complete) continue;
+            image.classList.add("reader-image-pending");
+            const settled = () => {
+              image.classList.remove("reader-image-pending");
+              if (!this.destroyed && contentEl.contains(image)) void this.handleReflowResize(true).catch(console.error);
+            };
+            image.addEventListener("load", settled, { once: true });
+            image.addEventListener("error", settled, { once: true });
+          }
+        }
         contentEl.appendChild(wrap);
         this.activeFragment = targetFragment?.trim() || null;
       }
@@ -1051,7 +1137,21 @@ export class LocalReaderEngine {
         Boolean(this.openResult.contentChanged),
       );
       if (resolved) {
-        this.scrollToResolvedAnchor(resolved);
+        const suppressed = this.scrollToResolvedAnchor(resolved);
+        const hasPendingImages = typeof contentEl.querySelector === "function"
+          ? Boolean(contentEl.querySelector("img.reader-image-pending"))
+          : Array.from(contentEl.querySelectorAll?.(CHAPTER_IMAGES) ?? []).some(
+              (el) => el.classList?.contains?.("reader-image-pending"),
+            );
+        if ((suppressed || hasPendingImages) && resolved.level === "exact-cfi") {
+          this.reflowOriginAnchor = {
+            paragraphIndex: initialPos.paragraphIndex ?? 0,
+            charOffset: initialPos.charOffset ?? 0,
+            globalCharOffset: initialPos.charOffset ?? 0,
+            firstLineSnippet: initialPos.firstLineSnippet ?? "",
+            epubCfi: initialPos.epubCfi ?? "",
+          };
+        }
         if (this.openResult.contentChanged) {
           this.recoveryBanner =
             resolved.level === "exact-cfi"
@@ -1071,7 +1171,7 @@ export class LocalReaderEngine {
 
     if (skipSave) {
       if (this.dom && this.openResult.format !== "pdf") {
-        const captured = captureFirstVisibleAnchor(
+        const captured = this.reflowOriginAnchor ?? captureFirstVisibleAnchor(
           this.dom.viewportEl,
           this.dom.contentEl,
           this.effectiveDirection(),
@@ -1201,6 +1301,7 @@ export class LocalReaderEngine {
       ? Math.floor((W - marginX * 2 - gutter) / 2)
       : Math.floor(W - marginX * 2);
     const pageH = Math.max(200, H - marginY * 2);
+    this.lastPageH = pageH;
 
     viewportEl.dataset.dir = dir;
     viewportEl.dataset.paired = this.isPairedNow ? "true" : "false";
@@ -1238,6 +1339,7 @@ export class LocalReaderEngine {
       contentEl.style.columnGap = "0";
       contentEl.style.padding = "0";
 
+      layoutChapterImages(contentEl, this.pageStride, pageH, linePitch, true, 0);
       const sw = Math.max(this.pageStride, contentEl.scrollWidth);
       this.contentScrollWidth = sw;
       this.totalPages = Math.max(1, Math.ceil(sw / this.pageStride));
@@ -1282,6 +1384,7 @@ export class LocalReaderEngine {
       contentEl.style.columnFill = "auto";
       contentEl.style.padding = "0";
 
+      layoutChapterImages(contentEl, pageW, pageH, linePitch, false, 0);
       const sw = Math.max(vpWidth, contentEl.scrollWidth);
       this.contentScrollWidth = sw;
       this.totalPages = Math.max(1, Math.round((sw + this.colGap) / this.pageStride));
@@ -1307,12 +1410,21 @@ export class LocalReaderEngine {
       }
     }
     if (!target) return null;
+    if (target.localName !== "img" && target.localName !== "svg" && (target.localName === "figure" || !target.textContent?.trim())) {
+      target = target.querySelector("img, svg") ?? target;
+    }
+    return this.elementPage(target);
+  }
+
+  private elementPage(target: Element): number {
+    const contentEl = this.dom!.contentEl;
     const targetRect = target.getBoundingClientRect();
     const contentRect = contentEl.getBoundingClientRect();
     const dir = this.effectiveDirection();
     if (dir === "vertical-rl") {
-      const distFromRight = Math.max(0, contentRect.right - targetRect.right);
-      return Math.max(0, Math.floor(distFromRight / this.pageStride));
+      const distFromRight = Math.max(0, contentRect.right - targetRect.right + imagePadding(target, "paddingRight"));
+      // A negative index points into the chapter start hidden by the active line offset.
+      return Math.floor((distFromRight - this.linePhaseOffset + 0.5) / this.pageStride);
     }
     const distFromLeft = Math.max(0, targetRect.left - contentRect.left);
     return Math.max(0, Math.floor(distFromLeft / this.pageStride));
@@ -1325,8 +1437,78 @@ export class LocalReaderEngine {
     return true;
   }
 
-  private scrollToResolvedAnchor(resolved: ResolvedAnchor): void {
+  private refreshVerticalScrollMetrics(): void {
     if (!this.dom) return;
+    const { contentEl, viewportEl } = this.dom;
+    // Clear trailing scroll headroom before measuring scrollWidth so old headroom is never counted as pages.
+    if (contentEl.style) contentEl.style.minWidth = "";
+    viewportEl.style?.removeProperty?.("--last-page-end");
+    const measured = contentEl.scrollWidth;
+    const sw = Number.isFinite(measured) && measured > 0
+      ? Math.max(this.pageStride, measured)
+      : this.contentScrollWidth;
+    if (sw > 0) {
+      this.contentScrollWidth = sw;
+      this.totalPages = Math.max(
+        1,
+        Math.ceil(Math.max(this.pageStride, sw - this.linePhaseOffset) / this.pageStride),
+      );
+      if (this.pagination && this.openResult) {
+        this.pagination.recordMeasuredPages(
+          this.openResult.format === "txt" ? this.sectionIndex : this.spineIndex,
+          this.totalPages,
+        );
+      }
+      const minSpanWidth = `${(this.isPairedNow ? this.totalPages + 2 : this.totalPages + 1) * this.pageStride}px`;
+      if (contentEl.style) contentEl.style.minWidth = minSpanWidth;
+      if (this.hingeViewport) {
+        viewportEl.style?.setProperty?.("--last-page-end", minSpanWidth);
+        const hingeContent = this.hingeViewport.firstElementChild as HTMLElement | null;
+        if (hingeContent) {
+          if (hingeContent.style && contentEl.style) hingeContent.style.minWidth = minSpanWidth;
+          const srcImgs = contentEl.querySelectorAll<HTMLImageElement | SVGSVGElement>(CHAPTER_IMAGES);
+          const dstImgs = hingeContent.querySelectorAll<HTMLImageElement | SVGSVGElement>(CHAPTER_IMAGES);
+          srcImgs.forEach((src, i) => {
+            const dst = dstImgs[i];
+            if (!dst) return;
+            dst.style.display = src.style.display;
+            dst.style.paddingRight = src.style.paddingRight;
+            dst.style.paddingLeft = src.style.paddingLeft;
+          });
+        }
+      }
+    }
+  }
+
+  private syncVerticalImagePhase(startIndex = 0): boolean {
+    if (!this.dom || this.effectiveDirection() !== "vertical-rl") return false;
+    const { contentEl } = this.dom;
+    const adjusted = layoutChapterImages(
+      contentEl,
+      this.pageStride,
+      this.lastPageH,
+      this.linePitch,
+      true,
+      this.linePhaseOffset,
+      startIndex,
+    );
+    if (!adjusted) return false;
+    this.refreshVerticalScrollMetrics();
+    return true;
+  }
+
+  private scrollToResolvedAnchor(resolved: ResolvedAnchor): boolean {
+    if (!this.dom) return false;
+    if ("image" in resolved) {
+      if (this.linePhaseOffset > 0) {
+        this.linePhaseOffset = 0;
+        if (!this.syncVerticalImagePhase() && this.contentScrollWidth > 0 && this.effectiveDirection() === "vertical-rl") {
+          this.totalPages = Math.max(1, Math.ceil(this.contentScrollWidth / this.pageStride));
+        }
+      }
+      this.scrollToPageIndex(this.elementPage(resolved.image));
+      return false;
+    }
     const { contentEl } = this.dom;
     const range = document.createRange();
     const off = Math.max(0, Math.min(resolved.node.data.length - 1, resolved.offset));
@@ -1361,26 +1543,79 @@ export class LocalReaderEngine {
         Math.min(this.pageStride - 1, exactOffsetFromRight - rawPage * this.pageStride),
       );
       this.linePhaseOffset = phase;
+      let targetPage = rawPage;
+      if (phase > 0 && this.syncVerticalImagePhase()) {
+        // Re-measure the anchor in case an earlier illustration shifted under the new phase.
+        const measureAnchorCenter = () => {
+          const r = range.getClientRects()[0] || range.getBoundingClientRect();
+          const cr = contentEl.getBoundingClientRect();
+          return {
+            contentRight: cr.right,
+            center: Math.max(0, cr.right - (r.left + r.right) / 2),
+          };
+        };
+        let measured = measureAnchorCenter();
+        const shift = measured.center - charCenterFromRight;
+        const newOffset = exactOffsetFromRight + shift;
+        const residual = (((newOffset - phase) % this.pageStride) + this.pageStride) % this.pageStride;
+        if (residual >= 0.5 && this.pageStride - residual >= 0.5) {
+          const images = Array.from(contentEl.querySelectorAll<HTMLImageElement | SVGSVGElement>(CHAPTER_IMAGES));
+          let lastEarlierIdx = -1;
+          for (let i = 0; i < images.length; i++) {
+            const img = images[i];
+            if (img.style.display === "inline") continue;
+            const r = img.getBoundingClientRect();
+            if (!r.width) continue;
+            const imgStart = measured.contentRight - r.right + imagePadding(img, "paddingRight");
+            if (imgStart < newOffset) lastEarlierIdx = i;
+          }
+          if (lastEarlierIdx >= 0) {
+            const earlier = images[lastEarlierIdx];
+            const prevAfter = imagePadding(earlier, "paddingLeft");
+            earlier.style.paddingLeft = `${prevAfter + (this.pageStride - residual)}px`;
+            layoutChapterImages(
+              contentEl,
+              this.pageStride,
+              this.lastPageH,
+              this.linePitch,
+              true,
+              this.linePhaseOffset,
+              lastEarlierIdx + 1,
+            );
+            this.refreshVerticalScrollMetrics();
+            measured = measureAnchorCenter();
+          }
+        }
+        targetPage = Math.max(0, Math.floor((measured.center - phase + 0.5) / this.pageStride));
+      }
       if (this.contentScrollWidth > 0) {
         this.totalPages = Math.max(
-          rawPage + 1,
+          targetPage + 1,
           Math.ceil(
             Math.max(this.pageStride, this.contentScrollWidth - this.linePhaseOffset) / this.pageStride,
           ),
         );
       }
-      this.scrollToPageIndex(rawPage);
+      this.scrollToPageIndex(targetPage);
+      return false;
     } else {
       this.linePhaseOffset = 0;
       const distFromLeft = Math.max(0, charRect.left - contentRect.left);
       const rawPage = Math.max(0, Math.floor(distFromLeft / this.pageStride));
       this.scrollToPageIndex(rawPage);
+      return false;
     }
   }
 
   private scrollToPageIndex(pageIdxZeroBased: number): void {
     if (!this.dom) return;
     const { viewportEl, contentEl } = this.dom;
+    if (pageIdxZeroBased < 0 && this.linePhaseOffset > 0) {
+      this.linePhaseOffset = 0;
+      if (!this.syncVerticalImagePhase() && this.contentScrollWidth > 0) {
+        this.totalPages = Math.max(1, Math.ceil(this.contentScrollWidth / this.pageStride));
+      }
+    }
     const clampedPage = Math.max(0, Math.min(this.totalPages - 1, pageIdxZeroBased));
     const alignedPage = clampedPage;
     const dir = this.effectiveDirection();
@@ -1505,13 +1740,7 @@ export class LocalReaderEngine {
 
     if (nextZero < 0) {
       if (curZero > 0 || this.linePhaseOffset > 0) {
-        if (this.linePhaseOffset > 0) {
-          this.linePhaseOffset = 0;
-          if (this.contentScrollWidth > 0 && this.effectiveDirection() === "vertical-rl") {
-            this.totalPages = Math.max(1, Math.ceil(this.contentScrollWidth / this.pageStride));
-          }
-        }
-        this.scrollToPageIndex(0);
+        this.scrollToPageIndex(nextZero);
         this.captureAndScheduleSave(false);
         return;
       }
@@ -1551,11 +1780,15 @@ export class LocalReaderEngine {
     }
   }
 
-  private async handleReflowResize(): Promise<void> {
+  private async handleReflowResize(chapterOnly = false): Promise<void> {
     if (!this.openResult || !this.dom || this.destroyed) return;
     if (this.pendingChapterLoad) {
-      this.pendingResizeAfterLoad = true;
+      if (chapterOnly) this.pendingImageLayout = true;
+      else this.pendingResizeAfterLoad = true;
       return;
+    }
+    if (!chapterOnly && this.openResult.format !== "pdf" && !this.currentChapter?.isImageOnly) {
+      this.pagination?.resetMeasurements();
     }
     await this.reflow.reflow(async (current) => {
       await this.waitForFontsAndLayout();
@@ -1567,7 +1800,6 @@ export class LocalReaderEngine {
         if (next.join(",") !== this.pairedSpineIndices.join(",")) await this.loadReflowableChapter(null, false, current);
         else this.applyReflowLayout();
       } else {
-        this.pagination?.resetMeasurements();
         this.applyReflowLayout();
         await this.waitForFontsAndLayout();
       }
@@ -1607,7 +1839,7 @@ export class LocalReaderEngine {
       else this.scheduleSave();
       return;
     }
-    const captured = captureFirstVisibleAnchor(
+    const captured = this.reflowOriginAnchor ?? captureFirstVisibleAnchor(
       this.dom.viewportEl,
       this.dom.contentEl,
       this.effectiveDirection(),
@@ -1999,7 +2231,7 @@ export class LocalReaderEngine {
       this.activeAnchor = preAnchor;
       this.reflow.capture(preAnchor);
     } else if (this.dom && !this.currentChapter?.isImageOnly) {
-      const captured = captureFirstVisibleAnchor(
+      const captured = this.reflowOriginAnchor ?? captureFirstVisibleAnchor(
         this.dom.viewportEl,
         this.dom.contentEl,
         this.effectiveDirection(),
