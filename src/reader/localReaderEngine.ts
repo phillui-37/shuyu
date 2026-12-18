@@ -1348,10 +1348,12 @@ export class LocalReaderEngine {
       const origin = block ? contentRect.right - block.getBoundingClientRect().right : 0;
       const measuredStart = charCenterFromRight - pitch / 2;
       const gridStart = origin + Math.round((measuredStart - origin) / pitch) * pitch;
-      // Snap small glyph metric differences, otherwise center the measured column.
+      const glyphStart = contentRect.right - charRect.right;
+      const glyphEnd = contentRect.right - charRect.left;
+      const fitsColumn = gridStart <= glyphStart && glyphEnd <= gridStart + pitch;
       const exactOffsetFromRight = Math.max(
         0,
-        Math.round(Math.abs(measuredStart - gridStart) <= 2 ? gridStart : measuredStart),
+        Math.min(glyphStart, Math.round(fitsColumn ? gridStart : measuredStart)),
       );
       const rawPage = Math.max(0, Math.floor(exactOffsetFromRight / this.pageStride));
       const phase = Math.max(
@@ -1425,9 +1427,7 @@ export class LocalReaderEngine {
         : `${this.currentPage}`;
     const itemIndex = this.openResult.format === "txt" ? this.sectionIndex : this.spineIndex;
     // Restoring or clearing a vertical offset can change the last page after layout.
-    if (this.pagination && this.pagination.measuredPages.get(itemIndex) !== this.totalPages) {
-      this.pagination.recordMeasuredPages(itemIndex, this.totalPages);
-    }
+    this.pagination?.recordMeasuredPages(itemIndex, this.totalPages);
     const spanPages =
       this.openResult.format === "epub" && this.currentChapter?.isImageOnly
         ? this.pairedSpineIndices.length

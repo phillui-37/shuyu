@@ -852,7 +852,13 @@ test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode a
   }
 });
 
-test("vertical reflow keeps whole columns after unfolding, folding and changing font size", async () => {
+for (const [headingWidth, centerShift, glyphWidth] of [[56, 1, 0], [0, 3, 0], [60, 0, 50]]) {
+  test(`vertical reflow after folding and font changes (heading ${headingWidth}px)`, async () => {
+    await checkVerticalReflow(headingWidth, centerShift, glyphWidth);
+  });
+}
+
+async function checkVerticalReflow(headingWidth: number, centerShift: number, glyphWidth: number) {
   const engine = new LocalReaderEngine({ fontSize: 21, fontFamily: "serif" }, {
     onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
     isToolsDialogOpen: () => false,
@@ -866,8 +872,6 @@ test("vertical reflow keeps whole columns after unfolding, folding and changing 
     style: { width: "", setProperty() {}, removeProperty() {} },
     getBoundingClientRect() { return { left: 0, right: parseFloat(this.style.width) }; },
   };
-  // A two-line heading takes 56px, so the following 28 columns start off the chapter grid.
-  const headingWidth = 56;
   const contentRight = () => viewportEl.getBoundingClientRect().right - viewportEl.scrollLeft;
   const paragraph = { getBoundingClientRect: () => ({ right: contentRight() - headingWidth }) };
   const link = {
@@ -883,9 +887,8 @@ test("vertical reflow keeps whole columns after unfolding, folding and changing 
   };
   function column(index: number) {
     const pitch = parseFloat(contentEl.style.lineHeight);
-    // The glyph center is 1px right of the line box center.
-    const center = contentRight() - headingWidth - (index + 0.5) * pitch + 1;
-    const half = parseFloat(contentEl.style.fontSize) / 2;
+    const center = contentRight() - headingWidth - (index + 0.5) * pitch + centerShift;
+    const half = (glyphWidth || parseFloat(contentEl.style.fontSize)) / 2;
     return { left: center - half, right: center + half };
   }
   const globals = {
@@ -911,19 +914,24 @@ test("vertical reflow keeps whole columns after unfolding, folding and changing 
       stageEl.clientWidth = width;
       await engine["handleReflowResize"]();
       assert.equal(engine["isPairedNow"], width === 768);
-      assert.equal(viewportEl.scrollLeft, -(headingWidth + 14 * 39));
+      assert.equal(viewportEl.scrollLeft, -(headingWidth + 14 * 39 - Math.max(0, (glyphWidth - 39) / 2)));
     }
     for (const fontSize of [22, 21]) {
       await engine.applySyncedSettings({ fontSize, fontFamily: "serif" });
       const { left, right } = viewportEl.getBoundingClientRect();
+      if (glyphWidth) {
+        assert.ok(column(14).right <= right);
+        continue;
+      }
       assert.ok(column(13).left >= right && column(14).right <= right);
       assert.ok(column(20).left >= left && column(21).right <= left);
       assert.equal(engine["totalPages"], 4);
     }
+    if (glyphWidth) return;
     await engine.turnPageDelta(1);
     assert.equal(engine["pageIndicator"], "第 4 / 4 頁 · 100%");
     for (let i = 0; i < 4; i++) await engine.turnPageDelta(-1);
-    assert.equal(engine["pageIndicator"], "第 1 / 5 頁 · 20%");
+    assert.equal(engine["pageIndicator"], headingWidth ? "第 1 / 5 頁 · 20%" : "第 1 / 4 頁 · 25%");
     engine["spreadPref"] = "paired";
     stageEl.clientWidth = 300;
     await engine["handleReflowResize"]();
@@ -935,6 +943,21 @@ test("vertical reflow keeps whole columns after unfolding, folding and changing 
       else Reflect.deleteProperty(globalThis, key);
     }
   }
+}
+
+test("revisiting a measured chapter refreshes estimates for unread chapters", () => {
+  const engine = new LocalReaderEngine({ fontSize: 21, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const pagination = new BookPaginationModel([5200, 120, 5200].map((charCount, index) =>
+    ({ index, charCount, isImageOnly: false })));
+  Object.assign(engine, { pagination, openResult: { format: "epub" } });
+  for (const [spineIndex, totalPages] of [[0, 10], [1, 1], [0, 10]]) {
+    Object.assign(engine, { spineIndex, totalPages });
+    engine["computePageIndicator"]();
+  }
+  assert.equal(pagination.pagesForItem(2), 10);
 });
 
 test("mock sync schema version toggle and upgradeSyncSchemaV2 migration round-trip", async () => {
