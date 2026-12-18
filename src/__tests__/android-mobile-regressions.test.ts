@@ -271,7 +271,7 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   const contentEl = {
     dataset: {}, style: new Style(),
     querySelectorAll: (selector: string) => selector.startsWith("[id]")
-      ? [...images, { localName: "figure", textContent: "", getAttribute: () => "plate", querySelector: () => images[0] }]
+      ? [...images, { localName: "figure", textContent: "Plate caption", getAttribute: () => "plate", querySelector: () => images[0] }]
       : [...images, glyph],
     getBoundingClientRect: () => ({ right: 800 }),
     get scrollWidth() { return 941 + gaps().flat().reduce((sum, gap) => sum + gap, 0); },
@@ -966,4 +966,25 @@ test("mock sync schema version toggle and upgradeSyncSchemaV2 migration round-tr
   assert.equal(upgraded.state.schemaVersion, 2);
   assert.equal(upgraded.state.needsV2Migration, false);
   assert.ok(upgraded.settings.fontSize >= 14);
+});
+
+test("image settlement remeasures only the current chapter", async () => {
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  let resets = 0;
+  let layouts = 0;
+  Object.assign(engine, {
+    dom: {}, openResult: { format: "epub" },
+    pagination: { resetMeasurements: () => resets++ },
+    waitForFontsAndLayout: async () => {},
+    applyReflowLayout: () => layouts++,
+  });
+  await engine["handleReflowResize"](true);
+  assert.equal(resets, 0);
+  assert.equal(layouts, 1);
+  await engine["handleReflowResize"]();
+  assert.equal(resets, 1);
+  assert.equal(layouts, 2);
 });

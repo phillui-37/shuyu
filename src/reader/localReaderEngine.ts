@@ -250,6 +250,7 @@ export class LocalReaderEngine {
   private hingeViewport: HTMLElement | null = null;
   private chapterLoadGeneration = 0;
   private pendingChapterLoad: Promise<void> | undefined;
+  private pendingImageLayout = false;
   private pendingResizeAfterLoad = false;
   private readonly saves = createLifecycleSaveCoordinator(
     async (payload: {
@@ -296,6 +297,7 @@ export class LocalReaderEngine {
     this.reflow.clearTurns();
     this.chapterLoadGeneration++;
     this.pendingChapterLoad = undefined;
+    this.pendingImageLayout = false;
     this.pendingResizeAfterLoad = false;
     this.destroyed = false;
     this.phase = "loading";
@@ -357,6 +359,7 @@ export class LocalReaderEngine {
     this.reflow.clearTurns();
     this.chapterLoadGeneration++;
     this.pendingChapterLoad = undefined;
+    this.pendingImageLayout = false;
     this.pendingResizeAfterLoad = false;
     this.hingeViewport?.remove();
     window.clearTimeout(this.saveTimer);
@@ -974,9 +977,11 @@ export class LocalReaderEngine {
     ).finally(() => {
       if (this.pendingChapterLoad !== load) return;
       this.pendingChapterLoad = undefined;
-      if (this.pendingResizeAfterLoad && !this.destroyed) {
+      if ((this.pendingResizeAfterLoad || this.pendingImageLayout) && !this.destroyed) {
+        const chapterOnly = !this.pendingResizeAfterLoad;
+        this.pendingImageLayout = false;
         this.pendingResizeAfterLoad = false;
-        void this.handleReflowResize().catch(console.error);
+        void this.handleReflowResize(chapterOnly).catch(console.error);
       }
     });
     this.pendingChapterLoad = load;
@@ -1060,7 +1065,7 @@ export class LocalReaderEngine {
             image.classList.add("reader-image-pending");
             const settled = () => {
               image.classList.remove("reader-image-pending");
-              if (!this.destroyed && contentEl.contains(image)) this.resize();
+              if (!this.destroyed && contentEl.contains(image)) void this.handleReflowResize(true).catch(console.error);
             };
             image.addEventListener("load", settled, { once: true });
             image.addEventListener("error", settled, { once: true });
@@ -1111,7 +1116,16 @@ export class LocalReaderEngine {
         Boolean(this.openResult.contentChanged),
       );
       if (resolved) {
-        this.scrollToResolvedAnchor(resolved);
+        const suppressed = this.scrollToResolvedAnchor(resolved);
+        if (suppressed && resolved.level === "exact-cfi") {
+          this.reflowOriginAnchor = {
+            paragraphIndex: initialPos.paragraphIndex ?? 0,
+            charOffset: initialPos.charOffset ?? 0,
+            globalCharOffset: initialPos.charOffset ?? 0,
+            firstLineSnippet: initialPos.firstLineSnippet ?? "",
+            epubCfi: initialPos.epubCfi ?? "",
+          };
+        }
         if (this.openResult.contentChanged) {
           this.recoveryBanner =
             resolved.level === "exact-cfi"
@@ -1131,7 +1145,7 @@ export class LocalReaderEngine {
 
     if (skipSave) {
       if (this.dom && this.openResult.format !== "pdf") {
-        const captured = captureFirstVisibleAnchor(
+        const captured = this.reflowOriginAnchor ?? captureFirstVisibleAnchor(
           this.dom.viewportEl,
           this.dom.contentEl,
           this.effectiveDirection(),
@@ -1375,7 +1389,7 @@ export class LocalReaderEngine {
       }
     }
     if (!target) return null;
-    if (target.localName !== "img" && target.localName !== "svg" && !target.textContent?.trim()) {
+    if (target.localName !== "img" && target.localName !== "svg" && (target.localName === "figure" || !target.textContent?.trim())) {
       target = target.querySelector("img, svg") ?? target;
     }
     return this.elementPage(target);
@@ -1401,11 +1415,11 @@ export class LocalReaderEngine {
     return true;
   }
 
-  private scrollToResolvedAnchor(resolved: ResolvedAnchor): void {
-    if (!this.dom) return;
+  private scrollToResolvedAnchor(resolved: ResolvedAnchor): boolean {
+    if (!this.dom) return false;
     if ("image" in resolved) {
       this.scrollToPageIndex(this.elementPage(resolved.image));
-      return;
+      return false;
     }
     const { contentEl } = this.dom;
     const range = document.createRange();
@@ -1451,11 +1465,13 @@ export class LocalReaderEngine {
         );
       }
       this.scrollToPageIndex(rawPage);
+      return cutsImage;
     } else {
       this.linePhaseOffset = 0;
       const distFromLeft = Math.max(0, charRect.left - contentRect.left);
       const rawPage = Math.max(0, Math.floor(distFromLeft / this.pageStride));
       this.scrollToPageIndex(rawPage);
+      return false;
     }
   }
 
@@ -1630,11 +1646,15 @@ export class LocalReaderEngine {
     }
   }
 
-  private async handleReflowResize(): Promise<void> {
+  private async handleReflowResize(chapterOnly = false): Promise<void> {
     if (!this.openResult || !this.dom || this.destroyed) return;
     if (this.pendingChapterLoad) {
-      this.pendingResizeAfterLoad = true;
+      if (chapterOnly) this.pendingImageLayout = true;
+      else this.pendingResizeAfterLoad = true;
       return;
+    }
+    if (!chapterOnly && this.openResult.format !== "pdf" && !this.currentChapter?.isImageOnly) {
+      this.pagination?.resetMeasurements();
     }
     await this.reflow.reflow(async (current) => {
       await this.waitForFontsAndLayout();
@@ -1646,7 +1666,6 @@ export class LocalReaderEngine {
         if (next.join(",") !== this.pairedSpineIndices.join(",")) await this.loadReflowableChapter(null, false, current);
         else this.applyReflowLayout();
       } else {
-        this.pagination?.resetMeasurements();
         this.applyReflowLayout();
         await this.waitForFontsAndLayout();
       }
@@ -1686,7 +1705,7 @@ export class LocalReaderEngine {
       else this.scheduleSave();
       return;
     }
-    const captured = captureFirstVisibleAnchor(
+    const captured = this.reflowOriginAnchor ?? captureFirstVisibleAnchor(
       this.dom.viewportEl,
       this.dom.contentEl,
       this.effectiveDirection(),
@@ -2078,7 +2097,7 @@ export class LocalReaderEngine {
       this.activeAnchor = preAnchor;
       this.reflow.capture(preAnchor);
     } else if (this.dom && !this.currentChapter?.isImageOnly) {
-      const captured = captureFirstVisibleAnchor(
+      const captured = this.reflowOriginAnchor ?? captureFirstVisibleAnchor(
         this.dom.viewportEl,
         this.dom.contentEl,
         this.effectiveDirection(),

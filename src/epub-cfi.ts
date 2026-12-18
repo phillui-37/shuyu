@@ -174,11 +174,12 @@ export function captureFirstVisibleAnchor(
   const vpBottom = vp.bottom - pad;
   const vpMidX = (vp.left + vp.right) / 2;
 
-  function visibleImage(): AnchorCapture | null {
+  function visibleImage(leadingOnly = false): AnchorCapture | null {
     for (const image of contentEl.querySelectorAll<HTMLImageElement | SVGSVGElement>(".chapter-body :is(img, svg):not(svg svg)")) {
       const r = image.getBoundingClientRect();
       const right = r.right - (parseFloat(image.style.paddingRight) || 0);
       const left = r.left + (parseFloat(image.style.paddingLeft) || 0);
+      if (leadingOnly && (direction === "vertical-rl" ? right <= vpMidX : left >= vpMidX)) continue;
       if (right > vpLeft && left < vpRight && r.bottom > vpTop && r.top < vpBottom) {
         return { paragraphIndex: 0, charOffset: 0, globalCharOffset: 0, firstLineSnippet: "",
           epubCfi: `epubcfi(/6/${(spineIndex + 1) * 2}!/4${elementPath(contentEl, image)})` };
@@ -290,6 +291,10 @@ export function captureFirstVisibleAnchor(
   }
 
   if (!bestScore) return visibleImage();
+  if (bestScore.pageBucket > 0) {
+    const image = visibleImage(true);
+    if (image) return image;
+  }
 
   const fullParaText = bestScore.paraEl.textContent ?? "";
   const tail = fullParaText.slice(bestScore.paraOffset).replace(/\s+/g, " ").trim();
@@ -316,7 +321,8 @@ export function findAnchorNode(
   const elementCfi = /^epubcfi\(\/6\/\d+!\/4((?:\/\d+(?:\[[^\]]*\])?)+)\)$/.exec(position.epubCfi ?? "");
   if (elementCfi) {
     for (const image of contentEl.querySelectorAll(".chapter-body :is(img, svg):not(svg svg)")) {
-      if (elementPath(contentEl, image) === elementCfi[1]) return { image, level: "exact-cfi" };
+      const assertedId = /\[([^\]]+)\]$/.exec(elementCfi[1])?.[1];
+      if ((assertedId && image.id === assertedId) || elementPath(contentEl, image) === elementCfi[1]) return { image, level: "exact-cfi" };
     }
   }
   const paragraphs = getBodyParagraphs(contentEl);
@@ -324,7 +330,7 @@ export function findAnchorNode(
 
   const snippetNeedle = (position.firstLineSnippet ?? "").replace(/\s+/g, "").slice(0, 12);
 
-  if (position.epubCfi && !preferSnippetVerification) {
+  if (!elementCfi && position.epubCfi && !preferSnippetVerification) {
     const resolved = resolveEpubCfi(position.epubCfi, contentEl);
     if (resolved) {
       const pIdx = paragraphs.findIndex((p) => p.contains(resolved.node));
@@ -337,7 +343,7 @@ export function findAnchorNode(
     }
   }
 
-  if (position.epubCfi && preferSnippetVerification) {
+  if (!elementCfi && position.epubCfi && preferSnippetVerification) {
     const resolved = resolveEpubCfi(position.epubCfi, contentEl);
     if (resolved) {
       const after = resolved.node.data.slice(resolved.offset).replace(/\s+/g, "");
