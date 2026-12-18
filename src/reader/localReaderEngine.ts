@@ -1054,6 +1054,18 @@ export class LocalReaderEngine {
         wrap.dataset.chapterHref = chapter.href;
         wrap.innerHTML = chapter.html;
         normalizeSvgIllustration(wrap);
+        if (!chapter.isImageOnly) {
+          for (const image of wrap.querySelectorAll("img")) {
+            if (image.complete) continue;
+            image.classList.add("reader-image-pending");
+            const settled = () => {
+              image.classList.remove("reader-image-pending");
+              if (!this.destroyed && contentEl.contains(image)) this.resize();
+            };
+            image.addEventListener("load", settled, { once: true });
+            image.addEventListener("error", settled, { once: true });
+          }
+        }
         contentEl.appendChild(wrap);
         this.activeFragment = targetFragment?.trim() || null;
       }
@@ -1363,11 +1375,19 @@ export class LocalReaderEngine {
       }
     }
     if (!target) return null;
+    if (target.localName !== "img" && target.localName !== "svg" && !target.textContent?.trim()) {
+      target = target.querySelector("img, svg") ?? target;
+    }
+    return this.elementPage(target);
+  }
+
+  private elementPage(target: Element): number {
+    const contentEl = this.dom!.contentEl;
     const targetRect = target.getBoundingClientRect();
     const contentRect = contentEl.getBoundingClientRect();
     const dir = this.effectiveDirection();
     if (dir === "vertical-rl") {
-      const distFromRight = Math.max(0, contentRect.right - targetRect.right + imageLeadingSpace(target));
+      const distFromRight = Math.max(0, contentRect.right - targetRect.right + imageLeadingSpace(target) - this.linePhaseOffset);
       return Math.max(0, Math.floor(distFromRight / this.pageStride));
     }
     const distFromLeft = Math.max(0, targetRect.left - contentRect.left);
@@ -1383,6 +1403,10 @@ export class LocalReaderEngine {
 
   private scrollToResolvedAnchor(resolved: ResolvedAnchor): void {
     if (!this.dom) return;
+    if ("image" in resolved) {
+      this.scrollToPageIndex(this.elementPage(resolved.image));
+      return;
+    }
     const { contentEl } = this.dom;
     const range = document.createRange();
     const off = Math.max(0, Math.min(resolved.node.data.length - 1, resolved.offset));

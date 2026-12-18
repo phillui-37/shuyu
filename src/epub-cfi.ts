@@ -8,7 +8,7 @@ export interface AnchorCapture {
   epubCfi: string;
 }
 
-export interface ResolvedAnchor {
+export type ResolvedAnchor = { image: Element; level: "exact-cfi" } | {
   node: Text;
   offset: number;
   paragraphIndex: number;
@@ -62,8 +62,12 @@ export function buildEpubCfi(
     }
   }
 
+  return `epubcfi(/6/${spineStep}!/4${elementPath(rootEl, parent)}/${textStep}:${Math.max(0, charOffset)})`;
+}
+
+function elementPath(rootEl: HTMLElement, element: Element): string {
   const steps: string[] = [];
-  let cur: HTMLElement | null = parent;
+  let cur: Element | null = element;
   while (cur && cur !== rootEl && cur.parentElement) {
     const p: HTMLElement = cur.parentElement;
     const siblings = Array.from(p.children);
@@ -74,7 +78,7 @@ export function buildEpubCfi(
     cur = p;
   }
 
-  return `epubcfi(/6/${spineStep}!/4${steps.join("")}/${textStep}:${Math.max(0, charOffset)})`;
+  return steps.join("");
 }
 
 export function parseEpubCfiSpineIndex(cfi?: string | null): number | null {
@@ -170,8 +174,20 @@ export function captureFirstVisibleAnchor(
   const vpBottom = vp.bottom - pad;
   const vpMidX = (vp.left + vp.right) / 2;
 
+  function visibleImage(): AnchorCapture | null {
+    for (const image of contentEl.querySelectorAll<HTMLImageElement | SVGSVGElement>(".chapter-body :is(img, svg):not(svg svg)")) {
+      const r = image.getBoundingClientRect();
+      const right = r.right - (parseFloat(image.style.paddingRight) || 0);
+      const left = r.left + (parseFloat(image.style.paddingLeft) || 0);
+      if (right > vpLeft && left < vpRight && r.bottom > vpTop && r.top < vpBottom) {
+        return { paragraphIndex: 0, charOffset: 0, globalCharOffset: 0, firstLineSnippet: "",
+          epubCfi: `epubcfi(/6/${(spineIndex + 1) * 2}!/4${elementPath(contentEl, image)})` };
+      }
+    }
+    return null;
+  }
   const paragraphs = getBodyParagraphs(contentEl);
-  if (paragraphs.length === 0) return null;
+  if (paragraphs.length === 0) return visibleImage();
 
   const cs = window.getComputedStyle(contentEl);
   const fontSize = Number.parseFloat(cs.fontSize || "18") || 18;
@@ -186,7 +202,7 @@ export function captureFirstVisibleAnchor(
       visibleParas.push({ idx: i, el, rect: r });
     }
   }
-  if (visibleParas.length === 0) return null;
+  if (visibleParas.length === 0) return visibleImage();
 
   const range = document.createRange();
   let bestScore: {
@@ -273,7 +289,7 @@ export function captureFirstVisibleAnchor(
     }
   }
 
-  if (!bestScore) return null;
+  if (!bestScore) return visibleImage();
 
   const fullParaText = bestScore.paraEl.textContent ?? "";
   const tail = fullParaText.slice(bestScore.paraOffset).replace(/\s+/g, " ").trim();
@@ -297,6 +313,12 @@ export function findAnchorNode(
   position: SourcePosition,
   preferSnippetVerification: boolean,
 ): ResolvedAnchor | null {
+  const elementCfi = /^epubcfi\(\/6\/\d+!\/4((?:\/\d+(?:\[[^\]]*\])?)+)\)$/.exec(position.epubCfi ?? "");
+  if (elementCfi) {
+    for (const image of contentEl.querySelectorAll(".chapter-body :is(img, svg):not(svg svg)")) {
+      if (elementPath(contentEl, image) === elementCfi[1]) return { image, level: "exact-cfi" };
+    }
+  }
   const paragraphs = getBodyParagraphs(contentEl);
   if (paragraphs.length === 0) return null;
 

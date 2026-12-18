@@ -236,7 +236,8 @@ test("mixed EPUB media use single-page bounds before image decoding and avoid co
   assert.match(rule, /break-inside:\s*avoid/);
   assert.match(rule, /max-width:[^;]*var\(--page-width\)/);
   assert.match(rule, /max-height:[^;]*var\(--page-height\)/);
-  const pending = stylesCss.match(/\.chapter-body img:not\(\[width\]\[height\]\)\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.doesNotMatch(stylesCss, /\.chapter-body img:not\(\[width\]\[height\]\)/);
+  const pending = stylesCss.match(/\.chapter-body img\.reader-image-pending:not\(\[width\]\[height\]\)\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(pending, /width:\s*var\(--page-width\)/);
   assert.match(pending, /height:\s*var\(--page-height\)/);
   assert.match(pending, /object-fit:\s*scale-down/);
@@ -269,7 +270,9 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   ]);
   const contentEl = {
     dataset: {}, style: new Style(),
-    querySelectorAll: () => [...images, glyph],
+    querySelectorAll: (selector: string) => selector.startsWith("[id]")
+      ? [...images, { localName: "figure", textContent: "", getAttribute: () => "plate", querySelector: () => images[0] }]
+      : [...images, glyph],
     getBoundingClientRect: () => ({ right: 800 }),
     get scrollWidth() { return 941 + gaps().flat().reduce((sum, gap) => sum + gap, 0); },
   };
@@ -292,6 +295,10 @@ test("mixed EPUB illustrations stay on one page and keep the following vertical 
   assert.equal(glyph.style.display, "inline");
   assert.equal(glyph.style.paddingLeft, "");
   assert.equal(engine["getFragmentPageZeroBased"]("image-0"), 1);
+
+  assert.equal(engine["getFragmentPageZeroBased"]("plate"), 1);
+  engine["linePhaseOffset"] = 140;
+  assert.equal(engine["getFragmentPageZeroBased"]("plate"), 0);
 
   // The same chapter reflows to a single page. Only the line alignment gap remains.
   paired = false;

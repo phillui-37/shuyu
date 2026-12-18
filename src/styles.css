@@ -679,7 +679,7 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   margin-inline: auto;
 }
 /* Reserve space before the EPUB image resource finishes loading. */
-.local-content .chapter-body img:not([width][height]) {
+.local-content .chapter-body img.reader-image-pending:not([width][height]) {
   width: var(--page-width) !important;
   height: var(--page-height) !important;
   object-fit: scale-down;

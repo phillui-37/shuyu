@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EPUB image sizing regression</title>
+<link rel="stylesheet" href="../styles.css">
+<div class="local-content" data-dir="vertical-rl" style="--page-width:350px;--page-height:500px;width:350px;height:500px">
+  <div class="chapter-body"><img class="reader-image-pending" alt=""></div>
+</div>
+<pre id="result">Running</pre>
+<script type="module">
+  const image = document.querySelector("img");
+  function checkSize(width, height) {
+    const rect = image.getBoundingClientRect();
+    if (rect.width !== width || rect.height !== height) {
+      throw new Error(`Expected ${width}×${height}, measured ${rect.width}×${rect.height}`);
+    }
+  }
+  try {
+    checkSize(350, 500);
+    image.src = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="19" height="19"/>');
+    await image.decode();
+    image.classList.remove("reader-image-pending");
+    checkSize(19, 19);
+    document.querySelector("#result").textContent = "Passed";
+  } catch (error) {
+    document.querySelector("#result").textContent = String(error);
+    throw error;
+  }
+</script>
