@@ -17,6 +17,7 @@ import {
   visualSideToDelta,
 } from "../reader/readerGestures.ts";
 import { ipc } from "../ipc.ts";
+import { BookPaginationModel } from "../pagination.ts";
 import type { LocalBookOpenResult } from "../types.ts";
 
 const repoRoot = process.cwd();
@@ -848,6 +849,91 @@ test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode a
     ipc.saveReaderSettings = origSaveSettings;
     ipc.saveLocalPosition = origSavePos;
     engine["reflow"].cancel();
+  }
+});
+
+test("vertical reflow keeps whole columns after unfolding, folding and changing font size", async () => {
+  const engine = new LocalReaderEngine({ fontSize: 21, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const stageEl = {
+    clientWidth: 320, clientHeight: 740,
+    getBoundingClientRect() { return { left: 0, right: this.clientWidth }; },
+  };
+  const viewportEl = {
+    dataset: {}, scrollLeft: 0,
+    style: { width: "", setProperty() {}, removeProperty() {} },
+    getBoundingClientRect() { return { left: 0, right: parseFloat(this.style.width) }; },
+  };
+  // A two-line heading takes 56px, so the following 28 columns start off the chapter grid.
+  const headingWidth = 56;
+  const contentRight = () => viewportEl.getBoundingClientRect().right - viewportEl.scrollLeft;
+  const paragraph = { getBoundingClientRect: () => ({ right: contentRight() - headingWidth }) };
+  const link = {
+    closest: () => paragraph,
+    getBoundingClientRect: () => column(14),
+  };
+  const contentEl = {
+    dataset: {}, style: { lineHeight: "", fontSize: "", setProperty() {} },
+    textContent: "正文", firstChild: { nodeType: 3, data: "正文", parentElement: link },
+    querySelectorAll: () => [], contains: () => true,
+    get scrollWidth() { return headingWidth + 28 * parseFloat(this.style.lineHeight); },
+    getBoundingClientRect: () => ({ right: contentRight() }),
+  };
+  function column(index: number) {
+    const pitch = parseFloat(contentEl.style.lineHeight);
+    // The glyph center is 1px right of the line box center.
+    const center = contentRight() - headingWidth - (index + 0.5) * pitch + 1;
+    const half = parseFloat(contentEl.style.fontSize) / 2;
+    return { left: center - half, right: center + half };
+  }
+  const globals = {
+    window: {}, Node: { TEXT_NODE: 3 },
+    document: { createRange: () => ({
+      setStart() {}, setEnd() {}, getClientRects: () => [column(14)],
+    }) },
+  };
+  const original = Object.getOwnPropertyDescriptors(globalThis);
+  try {
+    Object.assign(globalThis, globals);
+    Object.assign(engine, {
+      phase: "ready", openResult: { format: "epub", source: {} },
+      dom: { stageEl, viewportEl, contentEl, spineLineEl: { style: {} } },
+      pagination: new BookPaginationModel([{ index: 0, charCount: 840, isImageOnly: false }]),
+      captureAndScheduleSave: () => {},
+    });
+    engine["reflow"].capture({
+      paragraphIndex: 0, charOffset: 0, globalCharOffset: 0,
+      firstLineSnippet: "正文", epubCfi: "epubcfi(/6/2!/4/1:0)",
+    });
+    for (const width of [768, 320]) {
+      stageEl.clientWidth = width;
+      await engine["handleReflowResize"]();
+      assert.equal(engine["isPairedNow"], width === 768);
+      assert.equal(viewportEl.scrollLeft, -(headingWidth + 14 * 39));
+    }
+    for (const fontSize of [22, 21]) {
+      await engine.applySyncedSettings({ fontSize, fontFamily: "serif" });
+      const { left, right } = viewportEl.getBoundingClientRect();
+      assert.ok(column(13).left >= right && column(14).right <= right);
+      assert.ok(column(20).left >= left && column(21).right <= left);
+      assert.equal(engine["totalPages"], 4);
+    }
+    await engine.turnPageDelta(1);
+    assert.equal(engine["pageIndicator"], "第 4 / 4 頁 · 100%");
+    for (let i = 0; i < 4; i++) await engine.turnPageDelta(-1);
+    assert.equal(engine["pageIndicator"], "第 1 / 5 頁 · 20%");
+    engine["spreadPref"] = "paired";
+    stageEl.clientWidth = 300;
+    await engine["handleReflowResize"]();
+    assert.ok(viewportEl.getBoundingClientRect().right <= stageEl.clientWidth);
+  } finally {
+    for (const key of Object.keys(globals) as (keyof typeof globals)[]) {
+      const descriptor = original[key];
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
   }
 });
 
