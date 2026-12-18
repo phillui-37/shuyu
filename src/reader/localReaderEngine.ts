@@ -1219,7 +1219,7 @@ export class LocalReaderEngine {
     }
 
     if (dir === "vertical-rl") {
-      const linesPerPage = Math.max(4, Math.floor(rawPageW / linePitch));
+      const linesPerPage = Math.max(1, Math.floor(rawPageW / linePitch));
       this.pageStride = segmentedText?.pageWidth ?? linesPerPage * linePitch;
       const spreadStride = this.isPairedNow && !layout.segmented ? this.pageStride * 2 : this.pageStride;
 
@@ -1292,12 +1292,6 @@ export class LocalReaderEngine {
       }
     }
 
-    if (this.pagination) {
-      this.pagination.recordMeasuredPages(
-        this.openResult?.format === "txt" ? this.sectionIndex : this.spineIndex,
-        this.totalPages,
-      );
-    }
     this.computePageIndicator();
     this.emitSnapshot();
   }
@@ -1348,12 +1342,19 @@ export class LocalReaderEngine {
         0,
         contentRect.right - (charRect.left + charRect.right) / 2,
       );
-      const charRightFromRight = Math.max(0, contentRect.right - charRect.right);
-      const lineIndex = Math.max(0, Math.floor(charCenterFromRight / pitch));
-      let exactOffsetFromRight = lineIndex * pitch;
-      if (exactOffsetFromRight > charRightFromRight) {
-        exactOffsetFromRight = Math.max(0, Math.floor(charRightFromRight - 2));
-      }
+      // Headings and illustrations can shift columns off the chapter grid. Use the
+      // enclosing block, since an inline link's bounds only describe its glyphs.
+      const block = resolved.node.parentElement?.closest("p, div, li, blockquote, pre, h1, h2, h3, h4, h5, h6");
+      const origin = block ? contentRect.right - block.getBoundingClientRect().right : 0;
+      const measuredStart = charCenterFromRight - pitch / 2;
+      const gridStart = origin + Math.round((measuredStart - origin) / pitch) * pitch;
+      const glyphStart = contentRect.right - charRect.right;
+      const glyphEnd = contentRect.right - charRect.left;
+      const fitsColumn = gridStart <= glyphStart && glyphEnd <= gridStart + pitch;
+      const exactOffsetFromRight = Math.max(
+        0,
+        Math.min(glyphStart, Math.round(fitsColumn ? gridStart : measuredStart)),
+      );
       const rawPage = Math.max(0, Math.floor(exactOffsetFromRight / this.pageStride));
       const phase = Math.max(
         0,
@@ -1425,6 +1426,8 @@ export class LocalReaderEngine {
         ? `${this.currentPage}–${this.currentPage + 1}`
         : `${this.currentPage}`;
     const itemIndex = this.openResult.format === "txt" ? this.sectionIndex : this.spineIndex;
+    // Restoring or clearing a vertical offset can change the last page after layout.
+    this.pagination?.recordMeasuredPages(itemIndex, this.totalPages);
     const spanPages =
       this.openResult.format === "epub" && this.currentChapter?.isImageOnly
         ? this.pairedSpineIndices.length

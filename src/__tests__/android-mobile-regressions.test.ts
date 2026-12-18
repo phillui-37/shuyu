@@ -17,6 +17,7 @@ import {
   visualSideToDelta,
 } from "../reader/readerGestures.ts";
 import { ipc } from "../ipc.ts";
+import { BookPaginationModel } from "../pagination.ts";
 import type { LocalBookOpenResult } from "../types.ts";
 
 const repoRoot = process.cwd();
@@ -849,6 +850,114 @@ test("vertical-rl reflow aligns anchor to exact first row in paired/hinge mode a
     ipc.saveLocalPosition = origSavePos;
     engine["reflow"].cancel();
   }
+});
+
+for (const [headingWidth, centerShift, glyphWidth] of [[56, 1, 0], [0, 3, 0], [60, 0, 50]]) {
+  test(`vertical reflow after folding and font changes (heading ${headingWidth}px)`, async () => {
+    await checkVerticalReflow(headingWidth, centerShift, glyphWidth);
+  });
+}
+
+async function checkVerticalReflow(headingWidth: number, centerShift: number, glyphWidth: number) {
+  const engine = new LocalReaderEngine({ fontSize: 21, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const stageEl = {
+    clientWidth: 320, clientHeight: 740,
+    getBoundingClientRect() { return { left: 0, right: this.clientWidth }; },
+  };
+  const viewportEl = {
+    dataset: {}, scrollLeft: 0,
+    style: { width: "", setProperty() {}, removeProperty() {} },
+    getBoundingClientRect() { return { left: 0, right: parseFloat(this.style.width) }; },
+  };
+  const contentRight = () => viewportEl.getBoundingClientRect().right - viewportEl.scrollLeft;
+  const paragraph = { getBoundingClientRect: () => ({ right: contentRight() - headingWidth }) };
+  const link = {
+    closest: () => paragraph,
+    getBoundingClientRect: () => column(14),
+  };
+  const contentEl = {
+    dataset: {}, style: { lineHeight: "", fontSize: "", setProperty() {} },
+    textContent: "正文", firstChild: { nodeType: 3, data: "正文", parentElement: link },
+    querySelectorAll: () => [], contains: () => true,
+    get scrollWidth() { return headingWidth + 28 * parseFloat(this.style.lineHeight); },
+    getBoundingClientRect: () => ({ right: contentRight() }),
+  };
+  function column(index: number) {
+    const pitch = parseFloat(contentEl.style.lineHeight);
+    const center = contentRight() - headingWidth - (index + 0.5) * pitch + centerShift;
+    const half = (glyphWidth || parseFloat(contentEl.style.fontSize)) / 2;
+    return { left: center - half, right: center + half };
+  }
+  const globals = {
+    window: {}, Node: { TEXT_NODE: 3 },
+    document: { createRange: () => ({
+      setStart() {}, setEnd() {}, getClientRects: () => [column(14)],
+    }) },
+  };
+  const original = Object.getOwnPropertyDescriptors(globalThis);
+  try {
+    Object.assign(globalThis, globals);
+    Object.assign(engine, {
+      phase: "ready", openResult: { format: "epub", source: {} },
+      dom: { stageEl, viewportEl, contentEl, spineLineEl: { style: {} } },
+      pagination: new BookPaginationModel([{ index: 0, charCount: 840, isImageOnly: false }]),
+      captureAndScheduleSave: () => {},
+    });
+    engine["reflow"].capture({
+      paragraphIndex: 0, charOffset: 0, globalCharOffset: 0,
+      firstLineSnippet: "正文", epubCfi: "epubcfi(/6/2!/4/1:0)",
+    });
+    for (const width of [768, 320]) {
+      stageEl.clientWidth = width;
+      await engine["handleReflowResize"]();
+      assert.equal(engine["isPairedNow"], width === 768);
+      assert.equal(viewportEl.scrollLeft, -(headingWidth + 14 * 39 - Math.max(0, (glyphWidth - 39) / 2)));
+    }
+    for (const fontSize of [22, 21]) {
+      await engine.applySyncedSettings({ fontSize, fontFamily: "serif" });
+      const { left, right } = viewportEl.getBoundingClientRect();
+      if (glyphWidth) {
+        assert.ok(column(14).right <= right);
+        continue;
+      }
+      assert.ok(column(13).left >= right && column(14).right <= right);
+      assert.ok(column(20).left >= left && column(21).right <= left);
+      assert.equal(engine["totalPages"], 4);
+    }
+    if (glyphWidth) return;
+    await engine.turnPageDelta(1);
+    assert.equal(engine["pageIndicator"], "第 4 / 4 頁 · 100%");
+    for (let i = 0; i < 4; i++) await engine.turnPageDelta(-1);
+    assert.equal(engine["pageIndicator"], headingWidth ? "第 1 / 5 頁 · 20%" : "第 1 / 4 頁 · 25%");
+    engine["spreadPref"] = "paired";
+    stageEl.clientWidth = 300;
+    await engine["handleReflowResize"]();
+    assert.ok(viewportEl.getBoundingClientRect().right <= stageEl.clientWidth);
+  } finally {
+    for (const key of Object.keys(globals) as (keyof typeof globals)[]) {
+      const descriptor = original[key];
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+}
+
+test("revisiting a measured chapter refreshes estimates for unread chapters", () => {
+  const engine = new LocalReaderEngine({ fontSize: 21, fontFamily: "serif" }, {
+    onSnapshot: () => {}, onWorksUpdated: () => {}, onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const pagination = new BookPaginationModel([5200, 120, 5200].map((charCount, index) =>
+    ({ index, charCount, isImageOnly: false })));
+  Object.assign(engine, { pagination, openResult: { format: "epub" } });
+  for (const [spineIndex, totalPages] of [[0, 10], [1, 1], [0, 10]]) {
+    Object.assign(engine, { spineIndex, totalPages });
+    engine["computePageIndicator"]();
+  }
+  assert.equal(pagination.pagesForItem(2), 10);
 });
 
 test("mock sync schema version toggle and upgradeSyncSchemaV2 migration round-trip", async () => {
