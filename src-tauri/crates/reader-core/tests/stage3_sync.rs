@@ -3,11 +3,12 @@ mod dav_server;
 
 use dav_server::{client, DavServer};
 use reader_core::sync::{
-    get_sync_state, manual_checks_webdav_href, resolve_sync_conflict,
-    sync_manual_checks_with_adapter, sync_with_adapter, ConflictChoice,
+    debug_feedback_webdav_href, get_sync_state, manual_checks_webdav_href, resolve_sync_conflict,
+    sync_debug_feedback_with_adapter, sync_manual_checks_with_adapter, sync_with_adapter,
+    ConflictChoice, DebugFeedbackSyncAdapter, DirectoryDebugFeedbackAdapter,
     DirectoryManualChecksAdapter, DirectorySyncAdapter, ExpectedRevision, ManualChecksSnapshot,
     ManualChecksSyncAdapter, ProgressSyncAdapter, SyncRevision, SyncSnapshot, VersionedSnapshot,
-    WebDavManualChecksAdapter, WebDavSyncAdapter,
+    WebDavDebugFeedbackAdapter, WebDavManualChecksAdapter, WebDavSyncAdapter,
 };
 use reader_core::types::{DavAccountInput, DavAccountPurpose, DavPreset};
 use reader_core::{
@@ -836,6 +837,85 @@ fn manual_checks_sync_retries_cas_conflict_without_losing_either_device() {
     assert_eq!(outcome.stage1_checks.len(), 2);
     assert!(outcome.stage1_checks.iter().any(|r| r.platform == "windows"));
     assert!(outcome.stage1_checks.iter().any(|r| r.platform == "linux"));
+}
+
+#[test]
+fn debug_feedback_sync_uses_separate_file_merges_two_devices_and_propagates_tombstones() {
+    assert_eq!(
+        debug_feedback_webdav_href("/.shuyu/progress-v1.json").unwrap(),
+        ".shuyu/dev-checks/feedback-v1.json",
+    );
+    assert_eq!(
+        debug_feedback_webdav_href("progress-v1.json").unwrap(),
+        "dev-checks/feedback-v1.json",
+    );
+    assert!(debug_feedback_webdav_href("/.shuyu/").is_err());
+
+    let server = DavServer::new();
+    let progress_adapter = WebDavSyncAdapter::new("dav-progress", client(&server));
+    let checks_adapter = WebDavManualChecksAdapter::new(client(&server)).unwrap();
+    let feedback_adapter = WebDavDebugFeedbackAdapter::new(client(&server)).unwrap();
+    assert_eq!(feedback_adapter.remote_path(), ".shuyu/dev-checks/feedback-v1.json");
+    assert_ne!(feedback_adapter.remote_path(), checks_adapter.remote_path());
+
+    let tmp = tempdir().unwrap();
+    let mut android = ReaderStore::open(&tmp.path().join("android.db"), None).unwrap();
+    let macos = ReaderStore::open(&tmp.path().join("macos.db"), None).unwrap();
+
+    // Seed progress + manual checks so we verify feedback uses its own independent file.
+    import(&mut android, "progress-book", 'p', None);
+    android.save_local_position("progress-book", position(5), None).unwrap();
+    sync(&android, &progress_adapter);
+    android
+        .save_stage1_check("android", "bilinovel", Stage1Capability::Login, CheckStatus::Pass, "ok")
+        .unwrap();
+    sync_manual_checks_with_adapter(&android, &checks_adapter).unwrap();
+
+    // Idempotent legacy ID migration + new entry on Android.
+    android.add_debug_feedback("Legacy note", Some("legacy-0")).unwrap();
+    android.add_debug_feedback("Legacy note", Some("legacy-0")).unwrap();
+    android.add_debug_feedback("Fold layout glitch", None).unwrap();
+    assert_eq!(android.list_debug_feedback().unwrap().len(), 2);
+
+    let first = sync_debug_feedback_with_adapter(&android, &feedback_adapter).unwrap();
+    assert!(first.uploaded);
+    assert_eq!(first.items.len(), 2);
+    {
+        let files = &server.state.lock().unwrap().files;
+        assert!(files.contains_key("/dav/.shuyu/progress-v1.json"));
+        assert!(files.contains_key("/dav/.shuyu/dev-checks/manual-checks-v1.json"));
+        assert!(files.contains_key("/dav/.shuyu/dev-checks/feedback-v1.json"));
+    }
+
+    // Device B (macOS) adds another entry and merges with Android.
+    macos.add_debug_feedback("Image padding check", None).unwrap();
+    let second = sync_debug_feedback_with_adapter(&macos, &feedback_adapter).unwrap();
+    assert!(second.uploaded);
+    assert_eq!(second.items.len(), 3);
+
+    // Android pulls macOS's entry, then removes legacy-0 (tombstone) and syncs.
+    let pulled = sync_debug_feedback_with_adapter(&android, &feedback_adapter).unwrap();
+    assert!(!pulled.uploaded);
+    assert_eq!(pulled.items.len(), 3);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    android.remove_debug_feedback("legacy-0").unwrap();
+    let deleted_push = sync_debug_feedback_with_adapter(&android, &feedback_adapter).unwrap();
+    assert!(deleted_push.uploaded);
+    assert_eq!(deleted_push.items.len(), 2);
+    assert!(!deleted_push.items.iter().any(|item| item.id == "legacy-0"));
+
+    // macOS syncs and receives the tombstone without resurrecting legacy-0.
+    let deleted_pull = sync_debug_feedback_with_adapter(&macos, &feedback_adapter).unwrap();
+    assert!(!deleted_pull.uploaded);
+    assert_eq!(deleted_pull.items.len(), 2);
+    assert!(!deleted_pull.items.iter().any(|item| item.id == "legacy-0"));
+
+    // Directory adapter also stores feedback in its own file under dev-checks/feedback-v1.json.
+    let dir_adapter = DirectoryDebugFeedbackAdapter::new(tmp.path().join("dir-sync"));
+    let dir_sync = sync_debug_feedback_with_adapter(&macos, &dir_adapter).unwrap();
+    assert!(dir_sync.uploaded);
+    assert!(tmp.path().join("dir-sync/dev-checks/feedback-v1.json").is_file());
 }
 
 #[test]

@@ -18,7 +18,7 @@ pub use store::{
 };
 pub use types::{
     ExportedSiteProfile, ProfileValidationResult, ProviderObservationStatus, ProviderSpreadAcceptance,
-    SiteProfileVersionSummary, BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
+    SiteProfileVersionSummary, BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, DebugFeedbackRecord, EditionSummary,
     EpubChapterPayload, EpubManifestPayload, EpubSpineItem, EpubTocItem, IdentifierQuality,
     LocalBookOpenResult, LocalFileInspection, LocalFormat, LocalInspectionResponse,
     PositionPrecision, ProbeResult, PageTurnDirection, ReaderFontFamily, ReaderHudMetric, ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome,

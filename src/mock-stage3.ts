@@ -1,10 +1,18 @@
-import { buildNextcloudDavUrl, manualChecksWebdavHref, MANUAL_CHECKS_FILENAME, MANUAL_CHECKS_SUBDIR, validateCustomDavUrl } from "./stage3-helpers.ts";
+import {
+  buildNextcloudDavUrl,
+  DEBUG_FEEDBACK_FILENAME,
+  debugFeedbackWebdavHref,
+  manualChecksWebdavHref,
+  MANUAL_CHECKS_FILENAME,
+  MANUAL_CHECKS_SUBDIR,
+  validateCustomDavUrl,
+} from "./stage3-helpers.ts";
 import { normalizeShelfTags } from "./shelfTags.ts";
 import type {
   BookCacheMutationResponse, BookCacheProgress, BookCachePruneReport, BookCacheStatus,
   CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
   ConflictChoice, DavAccountPublic, DavAccountPurpose, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
-  ManualChecksSyncOutcome, ProviderSpreadAcceptance, ReaderSettings,
+  ManualChecksSyncOutcome, DebugFeedbackRecord, DebugFeedbackSyncOutcome, ProviderSpreadAcceptance, ReaderSettings,
   SaveDavAccountInput, SourcePosition, SourceRecord, RecoveryConfirmation, RecoveryPreview,
   Stage1CheckRecord, SyncConflictRecord, SyncManualChecksInput, SyncNowInput, SyncStateSummary, WorkSummary,
 } from "./types.ts";
@@ -205,6 +213,10 @@ export function createMockStage3(
     revision: string;
     stage1Checks: Stage1CheckRecord[];
     spreadAcceptances: ProviderSpreadAcceptance[];
+  }>();
+  const remoteDebugFeedback = new Map<string, {
+    revision: string;
+    items: DebugFeedbackRecord[];
   }>();
   const listeners = new Set<(progress: BookCacheProgress) => void>();
   const works = getWorks;
@@ -1076,6 +1088,69 @@ export function createMockStage3(
         stage1Checks: copy(stage1Checks),
         spreadAcceptances: copy(spreadAcceptances),
       };
+    },
+    syncDebugFeedback(
+      input: SyncManualChecksInput,
+      localAllItems: DebugFeedbackRecord[],
+    ): DebugFeedbackSyncOutcome {
+      requireOnline();
+      let remotePath: string;
+      let key: string;
+      if (input.backend === "webdav") {
+        const cfg = account(input.accountId ?? "", "sync");
+        remotePath = debugFeedbackWebdavHref(cfg.syncHref);
+        key = `webdav:${cfg.accountId}:${remotePath}`;
+      } else {
+        const base = input.directoryPath?.trim() || "sync-test-dir";
+        remotePath = `${base.replace(/\/+$/u, "")}/${MANUAL_CHECKS_SUBDIR}/${DEBUG_FEEDBACK_FILENAME}`;
+        key = `directory:${remotePath}`;
+      }
+      const existing = remoteDebugFeedback.get(key);
+      const mergedMap = new Map<string, DebugFeedbackRecord>();
+      for (const rec of [...(existing?.items ?? []), ...localAllItems]) {
+        if (!rec.id.trim()) continue;
+        const prev = mergedMap.get(rec.id);
+        const newer = !prev
+          || rec.updatedAt > prev.updatedAt
+          || (rec.updatedAt === prev.updatedAt && (
+            (Boolean(rec.deletedAt) && !prev.deletedAt)
+            || (Boolean(rec.deletedAt) === Boolean(prev.deletedAt) && rec.text > prev.text)
+          ));
+        if (newer) mergedMap.set(rec.id, copy(rec));
+      }
+      const allMerged = [...mergedMap.values()].sort((a, b) => a.id.localeCompare(b.id));
+      const activeItems = allMerged
+        .filter((item) => !item.deletedAt)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      const changed = !existing || !same(existing.items, allMerged);
+      if (!existing && allMerged.length === 0) {
+        return { remotePath, revision: null, syncedAt: TICK, uploaded: false, items: [] };
+      }
+      const rev = changed ? `"feedback-${++revision}"` : existing.revision;
+      if (changed) {
+        remoteDebugFeedback.set(key, { revision: rev, items: copy(allMerged) });
+      }
+      return {
+        remotePath,
+        revision: rev,
+        syncedAt: TICK,
+        uploaded: changed,
+        items: copy(activeItems),
+      };
+    },
+    getMergedDebugFeedbackAll(input: SyncManualChecksInput): DebugFeedbackRecord[] {
+      let remotePath: string;
+      let key: string;
+      if (input.backend === "webdav") {
+        const cfg = account(input.accountId ?? "", "sync");
+        remotePath = debugFeedbackWebdavHref(cfg.syncHref);
+        key = `webdav:${cfg.accountId}:${remotePath}`;
+      } else {
+        const base = input.directoryPath?.trim() || "sync-test-dir";
+        remotePath = `${base.replace(/\/+$/u, "")}/${MANUAL_CHECKS_SUBDIR}/${DEBUG_FEEDBACK_FILENAME}`;
+        key = `directory:${remotePath}`;
+      }
+      return copy(remoteDebugFeedback.get(key)?.items ?? []);
     },
     setRemotePosition(targetId: string, sourceId: string, position: SourcePosition) {
       const t = target(targetId);

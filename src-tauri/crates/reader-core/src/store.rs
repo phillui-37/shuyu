@@ -17,7 +17,7 @@ use crate::error::CoreError;
 use crate::rules::parse_site_profile;
 use crate::types::{
     ExportedSiteProfile, ProviderSpreadAcceptance, SiteProfileVersionSummary,
-    BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, DavSourceAlias, EditionSummary,
+    BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, DavSourceAlias, DebugFeedbackRecord, EditionSummary,
     PositionPrecision, PageTurnDirection, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
     SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
     ReaderSettings, ShelfTagScope, WorkSummary,
@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS stage1_checks (
     notes TEXT NOT NULL DEFAULT '',
     observed_at TEXT NOT NULL,
     PRIMARY KEY (platform, provider_id, capability)
+);
+
+CREATE TABLE IF NOT EXISTS debug_feedback (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -347,6 +355,7 @@ impl ReaderStore {
             profiles: self.list_profiles()?,
             stage1_checks: self.list_stage1_checks()?,
             spread_acceptances: self.list_provider_spread_acceptances()?,
+            debug_feedback: self.list_debug_feedback()?,
         })
     }
 
@@ -1094,6 +1103,180 @@ impl ReaderStore {
             self.list_stage1_checks()?,
             self.list_provider_spread_acceptances()?,
         ))
+    }
+
+    pub fn list_debug_feedback(&self) -> Result<Vec<DebugFeedbackRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, text, created_at, updated_at, deleted_at
+             FROM debug_feedback
+             WHERE deleted_at IS NULL
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DebugFeedbackRecord {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_debug_feedback_all(&self) -> Result<Vec<DebugFeedbackRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, text, created_at, updated_at, deleted_at
+             FROM debug_feedback
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DebugFeedbackRecord {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_debug_feedback(
+        &self,
+        text: &str,
+        id: Option<&str>,
+    ) -> Result<Vec<DebugFeedbackRecord>, CoreError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return self.list_debug_feedback();
+        }
+        let now = now_utc_iso();
+        let record_id = id
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("fb-{}", Uuid::new_v4()));
+        self.conn.execute(
+            "INSERT OR IGNORE INTO debug_feedback (id, text, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![record_id, trimmed, now, now],
+        )?;
+        self.list_debug_feedback()
+    }
+
+    pub fn remove_debug_feedback(&self, id: &str) -> Result<Vec<DebugFeedbackRecord>, CoreError> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return self.list_debug_feedback();
+        }
+        let now = now_utc_iso();
+        self.conn.execute(
+            "UPDATE debug_feedback
+             SET deleted_at = ?2, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![trimmed, now],
+        )?;
+        self.list_debug_feedback()
+    }
+
+    pub fn clear_debug_feedback(
+        &self,
+        ids: Option<&[String]>,
+    ) -> Result<Vec<DebugFeedbackRecord>, CoreError> {
+        let now = now_utc_iso();
+        let tx = self.conn.unchecked_transaction()?;
+        match ids {
+            Some(targets) => {
+                for id in targets {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    tx.execute(
+                        "UPDATE debug_feedback
+                         SET deleted_at = ?2, updated_at = ?2
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        params![trimmed, now],
+                    )?;
+                }
+            }
+            None => {
+                tx.execute(
+                    "UPDATE debug_feedback
+                     SET deleted_at = ?1, updated_at = ?1
+                     WHERE deleted_at IS NULL",
+                    params![now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.list_debug_feedback()
+    }
+
+    pub fn apply_debug_feedback(
+        &self,
+        incoming: &[DebugFeedbackRecord],
+    ) -> Result<Vec<DebugFeedbackRecord>, CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut current = std::collections::HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, text, created_at, updated_at, deleted_at
+                 FROM debug_feedback",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DebugFeedbackRecord {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    created_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    deleted_at: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                let rec = row?;
+                current.insert(rec.id.clone(), rec);
+            }
+        }
+        for record in incoming {
+            if record.id.trim().is_empty() {
+                continue;
+            }
+            let should_write = match current.get(&record.id) {
+                Some(existing) => crate::sync::feedback::is_newer_feedback(record, existing),
+                None => true,
+            };
+            if should_write {
+                tx.execute(
+                    "INSERT INTO debug_feedback (id, text, created_at, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                         text = excluded.text,
+                         created_at = excluded.created_at,
+                         updated_at = excluded.updated_at,
+                         deleted_at = excluded.deleted_at",
+                    params![
+                        record.id,
+                        record.text,
+                        record.created_at,
+                        record.updated_at,
+                        record.deleted_at,
+                    ],
+                )?;
+                current.insert(record.id.clone(), record.clone());
+            }
+        }
+        tx.commit()?;
+        self.list_debug_feedback()
     }
 
     pub fn get_source(&self, source_id: &str) -> Result<Option<SourceRecord>, CoreError> {

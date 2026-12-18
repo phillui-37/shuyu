@@ -36,7 +36,13 @@ import {
   type WorkStatus,
   type WorkSummary,
 } from "../ipc";
-import type { RecoveryPreview, UpsertSourceInput } from "../types";
+import type {
+  DebugFeedbackRecord,
+  DebugFeedbackSyncOutcome,
+  DevSidecarSyncSummary,
+  RecoveryPreview,
+  UpsertSourceInput,
+} from "../types";
 import {
   createAutoSyncCoordinator,
   createExternalCheckpoint,
@@ -123,12 +129,8 @@ export interface AppStoreState {
   syncAccountId: string;
   syncDirectory: string;
   syncState: SyncStateSummary | null;
-  manualChecksLastSync: {
-    remotePath: string;
-    syncedAt: string;
-    revision: string | null;
-    uploaded: boolean;
-  } | null;
+  manualChecksLastSync: DevSidecarSyncSummary | null;
+  feedbackLastSync: DevSidecarSyncSummary | null;
   notice: string;
   activeReaderReminder: ReaderReminder | null;
   dialog: ActiveDialog;
@@ -172,6 +174,10 @@ export interface AppStoreActions {
   upgradeSyncSchemaV2: () => Promise<UpgradeMigrationOutcome>;
   syncNow: () => Promise<void>;
   syncManualChecks: () => Promise<ManualChecksSyncOutcome>;
+  addDebugFeedback: (text: string, id?: string | null) => Promise<DebugFeedbackRecord[]>;
+  removeDebugFeedback: (id: string) => Promise<DebugFeedbackRecord[]>;
+  clearDebugFeedback: (ids?: string[] | null) => Promise<DebugFeedbackRecord[]>;
+  syncDebugFeedback: () => Promise<DebugFeedbackSyncOutcome>;
   resolveConflict: (conflictId: string, revision: string, choice: ConflictChoice) => Promise<boolean>;
   openReaderForSource: (source: SourceRecord, work: WorkSummary) => Promise<void>;
   openReaderRaw: (providerId: string, url: string, titleHint?: string) => Promise<void>;
@@ -247,6 +253,7 @@ export function createAppStore(): AppStoreValue {
       profiles: [],
       stage1Checks: [],
       spreadAcceptances: [],
+      debugFeedback: [],
       settings: { fontSize: 19, fontFamily: "serif" },
     },
     screen: "library",
@@ -264,6 +271,7 @@ export function createAppStore(): AppStoreValue {
     syncDirectory: globalThis.localStorage?.getItem("shuyu-sync-directory") ?? "",
     syncState: null,
     manualChecksLastSync: null,
+    feedbackLastSync: null,
     notice: "",
     activeReaderReminder: null,
     dialog: { kind: "none" },
@@ -361,6 +369,58 @@ export function createAppStore(): AppStoreValue {
     return Boolean(account && account.baseUrl.trim());
   }
 
+  const dirtyDevSidecars = { checks: false, feedback: false };
+  let devSidecarTimer: ReturnType<typeof setTimeout> | undefined;
+  let devSidecarRunning: Promise<void> | undefined;
+
+  async function flushDevSidecars(): Promise<void> {
+    if (!DEV_CHECKS_ENABLED || !canAutoSync()) return;
+    if (devSidecarTimer) {
+      clearTimeout(devSidecarTimer);
+      devSidecarTimer = undefined;
+    }
+    if (devSidecarRunning) {
+      await devSidecarRunning;
+      if (!dirtyDevSidecars.checks && !dirtyDevSidecars.feedback) return;
+    }
+    devSidecarRunning = (async () => {
+      while (canAutoSync() && (dirtyDevSidecars.checks || dirtyDevSidecars.feedback)) {
+        if (dirtyDevSidecars.checks) {
+          dirtyDevSidecars.checks = false;
+          try {
+            await actions.syncManualChecks();
+          } catch {
+            dirtyDevSidecars.checks = true;
+            break;
+          }
+        }
+        if (dirtyDevSidecars.feedback) {
+          dirtyDevSidecars.feedback = false;
+          try {
+            await actions.syncDebugFeedback();
+          } catch {
+            dirtyDevSidecars.feedback = true;
+            break;
+          }
+        }
+      }
+    })().finally(() => {
+      devSidecarRunning = undefined;
+    });
+    await devSidecarRunning;
+  }
+
+  function scheduleDevSidecarAutoSync(kind: "checks" | "feedback") {
+    if (!DEV_CHECKS_ENABLED) return;
+    dirtyDevSidecars[kind] = true;
+    if (!canAutoSync()) return;
+    if (devSidecarTimer) clearTimeout(devSidecarTimer);
+    devSidecarTimer = setTimeout(() => {
+      devSidecarTimer = undefined;
+      void flushDevSidecars();
+    }, 400);
+  }
+
   function applySyncState(
     targetId: string,
     summary: SyncStateSummary,
@@ -398,7 +458,12 @@ export function createAppStore(): AppStoreValue {
         }
         if (summary.offline) return undefined;
         const pushOnly = trigger === "pause" || trigger === "close" || trigger === "close-reader";
-        if (pushOnly && summary.pendingChangesCount === 0) return undefined;
+        if (pushOnly && summary.pendingChangesCount === 0) {
+          if (DEV_CHECKS_ENABLED && (dirtyDevSidecars.checks || dirtyDevSidecars.feedback)) {
+            await flushDevSidecars();
+          }
+          return undefined;
+        }
       }
 
       const localSourceIdBefore = state.screen === "local-reader" ? state.activeLocalSource?.sourceId ?? null : null;
@@ -437,6 +502,21 @@ export function createAppStore(): AppStoreValue {
 
         syncRequest += 1;
         applySyncState(targetId, response.state, response.works, response.settings);
+        if (DEV_CHECKS_ENABLED) {
+          setState((draft) => {
+            if (response.stage1Checks) draft.boot.stage1Checks = response.stage1Checks;
+            if (response.spreadAcceptances) draft.boot.spreadAcceptances = response.spreadAcceptances;
+            if (response.debugFeedback) draft.boot.debugFeedback = response.debugFeedback;
+            if (response.manualChecksSync) {
+              draft.manualChecksLastSync = response.manualChecksSync;
+              dirtyDevSidecars.checks = false;
+            }
+            if (response.feedbackSync) {
+              draft.feedbackLastSync = response.feedbackSync;
+              dirtyDevSidecars.feedback = false;
+            }
+          });
+        }
 
         if (
           response.settings
@@ -906,6 +986,53 @@ export function createAppStore(): AppStoreValue {
           uploaded: outcome.uploaded,
         };
       });
+      dirtyDevSidecars.checks = false;
+      return outcome;
+    },
+
+    async addDebugFeedback(text, id) {
+      const items = await ipc.addDebugFeedback(text, id ?? null);
+      setState((draft) => {
+        draft.boot.debugFeedback = items;
+      });
+      scheduleDevSidecarAutoSync("feedback");
+      return items;
+    },
+
+    async removeDebugFeedback(id) {
+      const items = await ipc.removeDebugFeedback(id);
+      setState((draft) => {
+        draft.boot.debugFeedback = items;
+      });
+      scheduleDevSidecarAutoSync("feedback");
+      return items;
+    },
+
+    async clearDebugFeedback(ids) {
+      const items = await ipc.clearDebugFeedback(ids ?? null);
+      setState((draft) => {
+        draft.boot.debugFeedback = items;
+      });
+      scheduleDevSidecarAutoSync("feedback");
+      return items;
+    },
+
+    async syncDebugFeedback() {
+      const outcome = await ipc.syncDebugFeedback({
+        backend: state.syncBackend,
+        accountId: state.syncAccountId || null,
+        directoryPath: state.syncDirectory.trim() || null,
+      });
+      setState((draft) => {
+        draft.boot.debugFeedback = outcome.items;
+        draft.feedbackLastSync = {
+          remotePath: outcome.remotePath,
+          syncedAt: outcome.syncedAt,
+          revision: outcome.revision,
+          uploaded: outcome.uploaded,
+        };
+      });
+      dirtyDevSidecars.feedback = false;
       return outcome;
     },
 
@@ -1271,6 +1398,7 @@ export function createAppStore(): AppStoreValue {
           session.providerId, normalizeStage1Platform(state.boot.platform), mode, accepted,
         );
         setState((draft) => { draft.boot.spreadAcceptances = entries; });
+        scheduleDevSidecarAutoSync("checks");
       } catch (error) {
         actions.setNotice(String(error));
       }
@@ -1418,6 +1546,7 @@ export function createAppStore(): AppStoreValue {
           draft.notice = `✓ 已儲存 ${providerId} · ${capability} 驗收記錄`;
         }
       });
+      scheduleDevSidecarAutoSync("checks");
     },
 
     async triggerLocalImport(presetPath?: string) {
