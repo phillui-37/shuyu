@@ -91,6 +91,54 @@ export function normalizeSvgIllustration(root: ParentNode): void {
   }
 }
 
+const CHAPTER_IMAGES = ".chapter-body :is(img, svg):not(svg svg)";
+
+function imageLeadingSpace(element: Element): number {
+  if (element.localName !== "img" && element.localName !== "svg") return 0;
+  return Number.parseFloat((element as HTMLImageElement | SVGSVGElement).style.paddingRight) || 0;
+}
+
+function layoutChapterImages(content: HTMLElement, pageWidth: number, pageHeight: number, linePitch: number): void {
+  const images = Array.from(content.querySelectorAll<HTMLImageElement | SVGSVGElement>(CHAPTER_IMAGES));
+  if (!images.length) return;
+  content.style.setProperty("--page-width", `${pageWidth}px`);
+  content.style.setProperty("--page-height", `${pageHeight}px`);
+  for (const image of images) {
+    image.style.paddingRight = "";
+    image.style.paddingLeft = "";
+  }
+  // EPUBs also use small images for individual characters within a line.
+  const inline = images.map((image) => {
+    const { width, height } = image.getBoundingClientRect();
+    return width > 0 && height > 0 && width <= linePitch && height <= linePitch;
+  });
+  images.forEach((image, index) => {
+    if (inline[index]) image.style.display = "inline";
+    else if (image.style.display === "inline") image.style.display = "";
+  });
+  if (content.dataset.dir !== "vertical-rl") return;
+
+  // Vertical pages are windows into one continuous strip. Read the unpadded
+  // positions together, then account for the space added by earlier images.
+  const right = content.getBoundingClientRect().right;
+  const rects = images.map((image) => image.getBoundingClientRect());
+  let added = 0;
+  images.forEach((image, index) => {
+    const rect = rects[index];
+    if (inline[index] || !rect.width) return;
+    const start = right - rect.right + added;
+    const remaining = pageWidth - (start % pageWidth);
+    const before = rect.width > remaining ? remaining : 0;
+    const end = start + before + rect.width;
+    const after = Math.ceil(end / linePitch) * linePitch - end;
+    // Content-box padding keeps the artwork intact and cannot collapse with
+    // paragraph margins. The next line starts on the original pitch grid.
+    image.style.paddingRight = `${before}px`;
+    image.style.paddingLeft = `${after}px`;
+    added += before + after;
+  });
+}
+
 export type SpreadPref = "auto" | "single" | "paired";
 
 export interface LocalTocItem {
@@ -1005,7 +1053,7 @@ export class LocalReaderEngine {
         wrap.className = chapter.isImageOnly ? "epub-image-single" : "chapter-body";
         wrap.dataset.chapterHref = chapter.href;
         wrap.innerHTML = chapter.html;
-        if (chapter.isImageOnly) normalizeSvgIllustration(wrap);
+        normalizeSvgIllustration(wrap);
         contentEl.appendChild(wrap);
         this.activeFragment = targetFragment?.trim() || null;
       }
@@ -1238,6 +1286,7 @@ export class LocalReaderEngine {
       contentEl.style.columnGap = "0";
       contentEl.style.padding = "0";
 
+      layoutChapterImages(contentEl, this.pageStride, pageH, linePitch);
       const sw = Math.max(this.pageStride, contentEl.scrollWidth);
       this.contentScrollWidth = sw;
       this.totalPages = Math.max(1, Math.ceil(sw / this.pageStride));
@@ -1282,6 +1331,7 @@ export class LocalReaderEngine {
       contentEl.style.columnFill = "auto";
       contentEl.style.padding = "0";
 
+      layoutChapterImages(contentEl, pageW, pageH, linePitch);
       const sw = Math.max(vpWidth, contentEl.scrollWidth);
       this.contentScrollWidth = sw;
       this.totalPages = Math.max(1, Math.round((sw + this.colGap) / this.pageStride));
@@ -1317,7 +1367,7 @@ export class LocalReaderEngine {
     const contentRect = contentEl.getBoundingClientRect();
     const dir = this.effectiveDirection();
     if (dir === "vertical-rl") {
-      const distFromRight = Math.max(0, contentRect.right - targetRect.right);
+      const distFromRight = Math.max(0, contentRect.right - targetRect.right + imageLeadingSpace(target));
       return Math.max(0, Math.floor(distFromRight / this.pageStride));
     }
     const distFromLeft = Math.max(0, targetRect.left - contentRect.left);
@@ -1359,7 +1409,15 @@ export class LocalReaderEngine {
         0,
         Math.min(this.pageStride - 1, exactOffsetFromRight - rawPage * this.pageStride),
       );
-      this.linePhaseOffset = phase;
+      // Moving the anchor to the first line also moves every later page edge.
+      // Keep the anchor on its original page if that shift would split an image.
+      const cutsImage = phase > 0 && Array.from(contentEl.querySelectorAll(CHAPTER_IMAGES)).some((image) => {
+        const rect = image.getBoundingClientRect();
+        const before = imageLeadingSpace(image);
+        const start = (contentRect.right - rect.right + before) % this.pageStride;
+        return start < phase && phase < start + rect.width - before;
+      });
+      this.linePhaseOffset = cutsImage ? 0 : phase;
       if (this.contentScrollWidth > 0) {
         this.totalPages = Math.max(
           rawPage + 1,

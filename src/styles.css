@@ -667,6 +667,28 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   max-height: 100%;
   object-fit: contain;
 }
+.local-content .chapter-body figure {
+  margin: 0;
+}
+.local-content .chapter-body :is(img, svg):not(svg svg) {
+  display: block;
+  break-inside: avoid;
+  max-width: min(100%, var(--page-width)) !important;
+  max-height: var(--page-height) !important;
+  margin: 0;
+  margin-inline: auto;
+}
+/* Reserve space before the EPUB image resource finishes loading. */
+.local-content .chapter-body img:not([width][height]) {
+  width: var(--page-width) !important;
+  height: var(--page-height) !important;
+  object-fit: scale-down;
+}
+.local-content[data-dir="vertical-rl"] .chapter-body :is(img, svg):not(svg svg) {
+  max-width: var(--page-width) !important;
+  max-height: min(100%, var(--page-height)) !important;
+  box-sizing: content-box;
+}
 .local-spine-line {
   position: sticky;
   inset: 0;
