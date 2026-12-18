@@ -269,7 +269,7 @@ function ChecksPanel() {
           >
             <p class="meta">
               目標（{state.syncBackend === "webdav" ? `WebDAV · ${activeSyncAccount()?.name}` : "本機資料夾"}）：
-              <code>{remoteTargetPath()}</code>（獨立子目錄，不影響 <code>progress-v1.json</code>）
+              <code>{remoteTargetPath()}</code>（獨立檔案，除錯版會隨主同步及每次變更自動同步，不影響 <code>progress-v1.json</code>）
             </p>
           </Show>
           <Show when={state.manualChecksLastSync}>

@@ -24,6 +24,8 @@ import type {
   SaveDavAccountInput,
   SyncManualChecksInput,
   ManualChecksSyncOutcome,
+  DebugFeedbackRecord,
+  DebugFeedbackSyncOutcome,
   SyncNowInput,
   SyncNowResponse,
   SyncStateSummary,
@@ -156,6 +158,10 @@ interface CommandMap {
   sync_now: { args: SyncNowInput; result: SyncNowResponse };
   upgrade_sync_schema_v2: { args: SyncNowInput; result: UpgradeSyncSchemaResponse };
   sync_manual_checks: { args: SyncManualChecksInput; result: ManualChecksSyncOutcome };
+  add_debug_feedback: { args: { text: string; id?: string | null }; result: DebugFeedbackRecord[] };
+  remove_debug_feedback: { args: { id: string }; result: DebugFeedbackRecord[] };
+  clear_debug_feedback: { args: { ids?: string[] | null }; result: DebugFeedbackRecord[] };
+  sync_debug_feedback: { args: SyncManualChecksInput; result: DebugFeedbackSyncOutcome };
   resolve_sync_conflict: {
     args: { targetId: string; conflictId: string; revision: string; choice: ConflictChoice };
     result: ResolveConflictResponse;
@@ -280,6 +286,12 @@ export const ipc = {
   syncNow: (input: SyncNowInput) => call("sync_now", input),
   upgradeSyncSchemaV2: (input: SyncNowInput) => call("upgrade_sync_schema_v2", input),
   syncManualChecks: (input: SyncManualChecksInput) => call("sync_manual_checks", input),
+  addDebugFeedback: (text: string, id?: string | null) =>
+    call("add_debug_feedback", { text, id: id ?? null }),
+  removeDebugFeedback: (id: string) => call("remove_debug_feedback", { id }),
+  clearDebugFeedback: (ids?: string[] | null) =>
+    call("clear_debug_feedback", { ids: ids ?? null }),
+  syncDebugFeedback: (input: SyncManualChecksInput) => call("sync_debug_feedback", input),
   resolveSyncConflict: (targetId: string, conflictId: string, revision: string, choice: ConflictChoice) =>
     call("resolve_sync_conflict", { targetId, conflictId, revision, choice }),
   loadEpubChapter: (sourceId: string, spineIndex: number) =>

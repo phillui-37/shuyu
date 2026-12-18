@@ -7,9 +7,12 @@ use reader_core::sync::{
 };
 #[cfg(dev_checks)]
 use reader_core::sync::{
-    DirectoryManualChecksAdapter, ManualChecksSyncOutcome, WebDavManualChecksAdapter,
+    DebugFeedbackSyncOutcome, DirectoryDebugFeedbackAdapter, DirectoryManualChecksAdapter,
+    ManualChecksSyncOutcome, WebDavDebugFeedbackAdapter, WebDavManualChecksAdapter,
 };
 use reader_core::webdav::WebDavClient;
+#[cfg(dev_checks)]
+use reader_core::{DebugFeedbackRecord, ProviderSpreadAcceptance, Stage1CheckRecord};
 use reader_core::{
     local, CoreError, DavAccountInput, DavAccountPublic, DavAccountPurpose, DavConnectionStatus,
     DavEntry, LocalInspectionResponse, ReaderSettings, ReaderStore, WorkSummary,
@@ -706,12 +709,38 @@ pub enum SyncBackend {
     Directory,
 }
 
+#[cfg(dev_checks)]
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevSidecarSyncSummary {
+    remote_path: String,
+    revision: Option<String>,
+    synced_at: String,
+    uploaded: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncNowResponse {
     outcome: SyncOutcome,
     state: SyncStateSummary,
     works: Vec<WorkSummary>,
     settings: ReaderSettings,
+    #[cfg(dev_checks)]
+    #[serde(rename = "stage1Checks", skip_serializing_if = "Option::is_none")]
+    stage1_checks: Option<Vec<Stage1CheckRecord>>,
+    #[cfg(dev_checks)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spread_acceptances: Option<Vec<ProviderSpreadAcceptance>>,
+    #[cfg(dev_checks)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_feedback: Option<Vec<DebugFeedbackRecord>>,
+    #[cfg(dev_checks)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual_checks_sync: Option<DevSidecarSyncSummary>,
+    #[cfg(dev_checks)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback_sync: Option<DevSidecarSyncSummary>,
 }
 
 #[derive(Serialize)]
@@ -730,6 +759,10 @@ pub async fn sync_now(
     run(&adapter, move |store, data_dir| {
         check_online(&store).map_err(ipc_error)?;
         let device_id = store.sync_device_id().map_err(ipc_error)?;
+        #[cfg(dev_checks)]
+        let mut manual_checks_sync: Option<DevSidecarSyncSummary> = None;
+        #[cfg(dev_checks)]
+        let mut feedback_sync: Option<DevSidecarSyncSummary> = None;
         let outcome = match backend {
             SyncBackend::Webdav => {
                 let id = account_id.as_deref().ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
@@ -761,6 +794,10 @@ pub async fn sync_now(
                 }
                 let tags_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
                 let thumb_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
+                #[cfg(dev_checks)]
+                let checks_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
+                #[cfg(dev_checks)]
+                let feedback_dav = WebDavClient::new(config.clone()).map_err(ipc_error)?;
                 let dav = WebDavClient::new(config).map_err(ipc_error)?;
                 let outcome = sync::sync_with_adapter(&store, &WebDavSyncAdapter::new(&target_id, dav), &device_id)
                     .map_err(ipc_error)?;
@@ -772,6 +809,35 @@ pub async fn sync_now(
                 if let Ok(thumb_adapter) = WebDavThumbnailSyncAdapter::new(thumb_dav) {
                     if let Err(err) = sync::sync_thumbnails_with_adapter(&store, &target_id, &thumb_adapter) {
                         eprintln!("[shuyu] webdav thumbnail sync skipped: {err}");
+                    }
+                }
+                #[cfg(dev_checks)]
+                {
+                    if let Ok(checks_adapter) = WebDavManualChecksAdapter::new(checks_dav) {
+                        match sync::sync_manual_checks_with_adapter(&store, &checks_adapter) {
+                            Ok(res) => {
+                                manual_checks_sync = Some(DevSidecarSyncSummary {
+                                    remote_path: res.remote_path,
+                                    revision: res.revision,
+                                    synced_at: res.synced_at,
+                                    uploaded: res.uploaded,
+                                });
+                            }
+                            Err(err) => eprintln!("[shuyu] webdav manual checks sync skipped: {err}"),
+                        }
+                    }
+                    if let Ok(feedback_adapter) = WebDavDebugFeedbackAdapter::new(feedback_dav) {
+                        match sync::sync_debug_feedback_with_adapter(&store, &feedback_adapter) {
+                            Ok(res) => {
+                                feedback_sync = Some(DevSidecarSyncSummary {
+                                    remote_path: res.remote_path,
+                                    revision: res.revision,
+                                    synced_at: res.synced_at,
+                                    uploaded: res.uploaded,
+                                });
+                            }
+                            Err(err) => eprintln!("[shuyu] webdav debug feedback sync skipped: {err}"),
+                        }
                     }
                 }
                 Ok::<SyncOutcome, String>(outcome)
@@ -789,6 +855,33 @@ pub async fn sync_now(
                 if let Err(err) = sync::sync_thumbnails_with_adapter(&store, &target_id, &thumb_adapter) {
                     eprintln!("[shuyu] directory thumbnail sync skipped: {err}");
                 }
+                #[cfg(dev_checks)]
+                {
+                    let checks_adapter = DirectoryManualChecksAdapter::new(&directory);
+                    match sync::sync_manual_checks_with_adapter(&store, &checks_adapter) {
+                        Ok(res) => {
+                            manual_checks_sync = Some(DevSidecarSyncSummary {
+                                remote_path: res.remote_path,
+                                revision: res.revision,
+                                synced_at: res.synced_at,
+                                uploaded: res.uploaded,
+                            });
+                        }
+                        Err(err) => eprintln!("[shuyu] directory manual checks sync skipped: {err}"),
+                    }
+                    let feedback_adapter = DirectoryDebugFeedbackAdapter::new(&directory);
+                    match sync::sync_debug_feedback_with_adapter(&store, &feedback_adapter) {
+                        Ok(res) => {
+                            feedback_sync = Some(DevSidecarSyncSummary {
+                                remote_path: res.remote_path,
+                                revision: res.revision,
+                                synced_at: res.synced_at,
+                                uploaded: res.uploaded,
+                            });
+                        }
+                        Err(err) => eprintln!("[shuyu] directory debug feedback sync skipped: {err}"),
+                    }
+                }
                 Ok(outcome)
             }
         }?;
@@ -797,6 +890,16 @@ pub async fn sync_now(
             state: sync::get_sync_state(&store, &target_id).map_err(ipc_error)?,
             works: store.list_works().map_err(ipc_error)?,
             settings: store.get_reader_settings().map_err(ipc_error)?,
+            #[cfg(dev_checks)]
+            stage1_checks: Some(store.list_stage1_checks().map_err(ipc_error)?),
+            #[cfg(dev_checks)]
+            spread_acceptances: Some(store.list_provider_spread_acceptances().map_err(ipc_error)?),
+            #[cfg(dev_checks)]
+            debug_feedback: Some(store.list_debug_feedback().map_err(ipc_error)?),
+            #[cfg(dev_checks)]
+            manual_checks_sync,
+            #[cfg(dev_checks)]
+            feedback_sync,
         })
     }).await
 }
@@ -868,6 +971,75 @@ pub async fn sync_manual_checks(
                     .map_or_else(|| data_dir.join("sync-test-dir"), PathBuf::from);
                 let checks_adapter = DirectoryManualChecksAdapter::new(directory);
                 sync::sync_manual_checks_with_adapter(&store, &checks_adapter)
+            }
+        }
+        .map_err(ipc_error)
+    })
+    .await
+}
+
+#[cfg(dev_checks)]
+#[tauri::command]
+pub async fn add_debug_feedback(
+    text: String,
+    id: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<DebugFeedbackRecord>, String> {
+    run(&adapter, move |store, _| {
+        store.add_debug_feedback(&text, id.as_deref()).map_err(ipc_error)
+    })
+    .await
+}
+
+#[cfg(dev_checks)]
+#[tauri::command]
+pub async fn remove_debug_feedback(
+    id: String,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<DebugFeedbackRecord>, String> {
+    run(&adapter, move |store, _| {
+        store.remove_debug_feedback(&id).map_err(ipc_error)
+    })
+    .await
+}
+
+#[cfg(dev_checks)]
+#[tauri::command]
+pub async fn clear_debug_feedback(
+    ids: Option<Vec<String>>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<DebugFeedbackRecord>, String> {
+    run(&adapter, move |store, _| {
+        store.clear_debug_feedback(ids.as_deref()).map_err(ipc_error)
+    })
+    .await
+}
+
+#[cfg(dev_checks)]
+#[tauri::command]
+pub async fn sync_debug_feedback(
+    backend: SyncBackend,
+    account_id: Option<String>,
+    directory_path: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<DebugFeedbackSyncOutcome, String> {
+    run(&adapter, move |store, data_dir| {
+        check_online(&store).map_err(ipc_error)?;
+        match backend {
+            SyncBackend::Webdav => {
+                let id = account_id
+                    .as_deref()
+                    .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+                let dav = client_for_purpose(&store, id, DavAccountPurpose::Sync).map_err(ipc_error)?;
+                let feedback_adapter = WebDavDebugFeedbackAdapter::new(dav).map_err(ipc_error)?;
+                sync::sync_debug_feedback_with_adapter(&store, &feedback_adapter)
+            }
+            SyncBackend::Directory => {
+                let directory = directory_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map_or_else(|| data_dir.join("sync-test-dir"), PathBuf::from);
+                let feedback_adapter = DirectoryDebugFeedbackAdapter::new(directory);
+                sync::sync_debug_feedback_with_adapter(&store, &feedback_adapter)
             }
         }
         .map_err(ipc_error)

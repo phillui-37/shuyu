@@ -5,12 +5,14 @@ import type { AppEvents } from "./ipc";
 
 import bilinovelProfile from "../site-profiles/bilinovel.json" with { type: "json" };
 import kindleProfile from "../site-profiles/kindle-jp.json" with { type: "json" };
+import { DEV_CHECKS_ENABLED } from "./devChecks.ts";
 import { createMockStage3, deduplicateMockPlaceholder, enrichMockPlaceholder, mockRecoveryPreview, removeMockSource } from "./mock-stage3.ts";
 import { normalizeShelfTags } from "./shelfTags.ts";
 import { validateProfileDraft } from "./stage4-helpers.ts";
 import type {
   BatteryStatus,
   DavBinding,
+  DebugFeedbackRecord,
   BootstrapState,
   CandidateMatch,
   EditionSummary,
@@ -25,6 +27,7 @@ import type {
   SourcePosition,
   SourceRecord,
   Stage1CheckRecord,
+  SyncNowResponse,
   TxtDocumentPayload,
   UpdateCheckResult,
   UpsertSourceInput,
@@ -65,6 +68,7 @@ const state: BootstrapState = {
   ],
   stage1Checks: [],
   spreadAcceptances: [],
+  debugFeedback: [],
   settings: {
     fontSize: 19,
     fontFamily: "serif",
@@ -597,6 +601,22 @@ function mockPdfBytes(): ArrayBuffer {
   return new TextEncoder().encode(pdf).buffer;
 }
 
+let mockFeedbackAll: DebugFeedbackRecord[] = [];
+let mockFeedbackSeq = 0;
+
+function activeMockFeedback(): DebugFeedbackRecord[] {
+  return clone(
+    mockFeedbackAll
+      .filter((item) => !item.deletedAt)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+  );
+}
+
+function nextMockIso(): string {
+  mockFeedbackSeq += 1;
+  return new Date(Date.now() + mockFeedbackSeq).toISOString();
+}
+
 export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
   await new Promise((r) => setTimeout(r, 60));
   switch (cmd) {
@@ -618,12 +638,88 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "get_sync_state": return stage3.summary(args.targetId);
     case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
     case "set_sync_schema_version": return stage3.setSchemaVersion(args.schemaVersion, args.targetId ?? undefined);
-    case "sync_now": return stage3.sync(args);
+    case "sync_now": {
+      const response: SyncNowResponse = stage3.sync(args);
+      if (DEV_CHECKS_ENABLED) {
+        try {
+          const checksOutcome = stage3.syncManualChecks(args, state.stage1Checks, state.spreadAcceptances);
+          state.stage1Checks = clone(checksOutcome.stage1Checks);
+          state.spreadAcceptances = clone(checksOutcome.spreadAcceptances);
+          response.stage1Checks = clone(checksOutcome.stage1Checks);
+          response.spreadAcceptances = clone(checksOutcome.spreadAcceptances);
+          response.manualChecksSync = {
+            remotePath: checksOutcome.remotePath,
+            revision: checksOutcome.revision,
+            syncedAt: checksOutcome.syncedAt,
+            uploaded: checksOutcome.uploaded,
+          };
+        } catch {
+          // Dev sidecar sync failure never blocks core progress sync.
+        }
+        try {
+          const fbOutcome = stage3.syncDebugFeedback(args, mockFeedbackAll);
+          mockFeedbackAll = stage3.getMergedDebugFeedbackAll(args);
+          state.debugFeedback = clone(fbOutcome.items);
+          response.debugFeedback = clone(fbOutcome.items);
+          response.feedbackSync = {
+            remotePath: fbOutcome.remotePath,
+            revision: fbOutcome.revision,
+            syncedAt: fbOutcome.syncedAt,
+            uploaded: fbOutcome.uploaded,
+          };
+        } catch {
+          // Dev sidecar sync failure never blocks core progress sync.
+        }
+      }
+      return response;
+    }
     case "upgrade_sync_schema_v2": return stage3.upgradeSchemaV2(args);
     case "sync_manual_checks": {
       const outcome = stage3.syncManualChecks(args, state.stage1Checks, state.spreadAcceptances);
       state.stage1Checks = clone(outcome.stage1Checks);
       state.spreadAcceptances = clone(outcome.spreadAcceptances);
+      return outcome;
+    }
+    case "add_debug_feedback": {
+      const text = String(args.text ?? "").trim();
+      if (text) {
+        const now = nextMockIso();
+        const id = (typeof args.id === "string" && args.id.trim()) || `fb-${Date.now()}-${mockFeedbackSeq}`;
+        if (!mockFeedbackAll.some((item) => item.id === id)) {
+          mockFeedbackAll.push({ id, text, createdAt: now, updatedAt: now, deletedAt: null });
+        }
+      }
+      state.debugFeedback = activeMockFeedback();
+      return clone(state.debugFeedback);
+    }
+    case "remove_debug_feedback": {
+      const id = String(args.id ?? "").trim();
+      const now = nextMockIso();
+      for (const item of mockFeedbackAll) {
+        if (item.id === id && !item.deletedAt) {
+          item.deletedAt = now;
+          item.updatedAt = now;
+        }
+      }
+      state.debugFeedback = activeMockFeedback();
+      return clone(state.debugFeedback);
+    }
+    case "clear_debug_feedback": {
+      const targetIds = Array.isArray(args.ids) ? new Set(args.ids.map(String)) : null;
+      const now = nextMockIso();
+      for (const item of mockFeedbackAll) {
+        if (!item.deletedAt && (!targetIds || targetIds.has(item.id))) {
+          item.deletedAt = now;
+          item.updatedAt = now;
+        }
+      }
+      state.debugFeedback = activeMockFeedback();
+      return clone(state.debugFeedback);
+    }
+    case "sync_debug_feedback": {
+      const outcome = stage3.syncDebugFeedback(args, mockFeedbackAll);
+      mockFeedbackAll = stage3.getMergedDebugFeedbackAll(args);
+      state.debugFeedback = clone(outcome.items);
       return outcome;
     }
     case "resolve_sync_conflict": return stage3.resolve(args.targetId, args.conflictId, args.revision, args.choice);

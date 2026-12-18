@@ -143,6 +143,14 @@ export interface Stage1CheckRecord {
   observedAt: string;
 }
 
+export interface DebugFeedbackRecord {
+  id: string;
+  text: string;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+}
+
 export interface BootstrapState {
   appVersion: string;
   platform: string;
@@ -153,6 +161,7 @@ export interface BootstrapState {
   profiles: SiteProfileSummary[];
   spreadAcceptances: ProviderSpreadAcceptance[];
   stage1Checks: Stage1CheckRecord[];
+  debugFeedback?: DebugFeedbackRecord[];
   settings: ReaderSettings;
 }
 
@@ -548,11 +557,23 @@ export interface SyncOutcome {
   revision: string | null;
 }
 
+export interface DevSidecarSyncSummary {
+  remotePath: string;
+  revision: string | null;
+  syncedAt: string;
+  uploaded: boolean;
+}
+
 export interface SyncNowResponse {
   outcome: SyncOutcome;
   state: SyncStateSummary;
   works: WorkSummary[];
   settings: ReaderSettings;
+  stage1Checks?: Stage1CheckRecord[];
+  spreadAcceptances?: ProviderSpreadAcceptance[];
+  debugFeedback?: DebugFeedbackRecord[];
+  manualChecksSync?: DevSidecarSyncSummary;
+  feedbackSync?: DevSidecarSyncSummary;
 }
 
 export interface UpgradeMigrationOutcome {
@@ -583,6 +604,14 @@ export interface ManualChecksSyncOutcome {
   uploaded: boolean;
   stage1Checks: Stage1CheckRecord[];
   spreadAcceptances: ProviderSpreadAcceptance[];
+}
+
+export interface DebugFeedbackSyncOutcome {
+  remotePath: string;
+  revision: string | null;
+  syncedAt: string;
+  uploaded: boolean;
+  items: DebugFeedbackRecord[];
 }
 
 export interface ResolveConflictResponse {

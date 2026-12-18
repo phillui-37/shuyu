@@ -9,7 +9,7 @@ import { mockSetRemotePosition } from "../mock.ts";
 import {
   applyBookCacheProgress, applyDavCacheResult, buildNextcloudDavUrl, canAutoRedownloadMissingSource,
   DEFAULT_SYNC_HREF, formatCacheBytes, formatOversizedCacheWarning, NEXTCLOUD_URL_PLACEHOLDER,
-  confirmRecovery, createOperationScope, davReadOptions, formatSyncConflict, manualChecksWebdavHref,
+  confirmRecovery, createOperationScope, davReadOptions, debugFeedbackWebdavHref, formatSyncConflict, manualChecksWebdavHref,
   parseIpcErrorCode, validateCustomDavUrl,
 } from "../stage3-helpers.ts";
 import { resolveDevChecksEnabled } from "../devChecks.ts";
@@ -500,6 +500,41 @@ test("manual checks sync resolves into a dedicated dev-checks subdir, enforces s
   const second = await ipc.syncManualChecks({ backend: "webdav", accountId: syncAccountId });
   assert.equal(second.uploaded, false);
   assert.equal(second.revision, first.revision);
+});
+
+test("debug feedback sync uses its own feedback-v1.json file and syncNow auto-syncs both dev sidecars", async () => {
+  assert.equal(debugFeedbackWebdavHref("/.shuyu/progress-v1.json"), ".shuyu/dev-checks/feedback-v1.json");
+  assert.equal(debugFeedbackWebdavHref("progress-v1.json"), "dev-checks/feedback-v1.json");
+  assert.notEqual(
+    debugFeedbackWebdavHref("/.shuyu/progress-v1.json"),
+    manualChecksWebdavHref("/.shuyu/progress-v1.json"),
+  );
+  assert.throws(() => debugFeedbackWebdavHref("/folder/"), /\[invalidDavPath\]/u);
+
+  const syncAccountId = "dev-auto-sync";
+  await ipc.saveWebdavConfig({ ...CONFIG, accountId: syncAccountId, purpose: "sync", syncHref: "/.shuyu/progress-v1.json" });
+
+  await ipc.saveStage1Check("android", "bilinovel", "open_book", "pass", "Auto-synced check");
+  const added = await ipc.addDebugFeedback("Illustration overflow check", "fb-test-1");
+  assert.ok(added.some((item) => item.id === "fb-test-1" && item.text === "Illustration overflow check"));
+
+  const syncRes = await ipc.syncNow({
+    targetId: `webdav:${syncAccountId}`,
+    backend: "webdav",
+    accountId: syncAccountId,
+  });
+  assert.equal(syncRes.manualChecksSync?.remotePath, ".shuyu/dev-checks/manual-checks-v1.json");
+  assert.equal(syncRes.manualChecksSync?.uploaded, true);
+  assert.equal(syncRes.feedbackSync?.remotePath, ".shuyu/dev-checks/feedback-v1.json");
+  assert.equal(syncRes.feedbackSync?.uploaded, true);
+  assert.ok(syncRes.debugFeedback?.some((item) => item.id === "fb-test-1"));
+
+  const removed = await ipc.removeDebugFeedback("fb-test-1");
+  assert.ok(!removed.some((item) => item.id === "fb-test-1"));
+  const fbSync = await ipc.syncDebugFeedback({ backend: "webdav", accountId: syncAccountId });
+  assert.equal(fbSync.remotePath, ".shuyu/dev-checks/feedback-v1.json");
+  assert.equal(fbSync.uploaded, true);
+  assert.ok(!fbSync.items.some((item) => item.id === "fb-test-1"));
 });
 
 test("bookshelf thumbnail helpers bound dimensions, prefer cached coverUrl, and sync sidecar covers cleanly", async () => {

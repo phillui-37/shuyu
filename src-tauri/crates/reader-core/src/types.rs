@@ -703,6 +703,17 @@ pub struct Stage1CheckRecord {
     pub observed_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugFeedbackRecord {
+    pub id: String,
+    pub text: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapState {
@@ -719,6 +730,8 @@ pub struct BootstrapState {
     pub stage1_checks: Vec<Stage1CheckRecord>,
     #[serde(default)]
     pub spread_acceptances: Vec<ProviderSpreadAcceptance>,
+    #[serde(default)]
+    pub debug_feedback: Vec<DebugFeedbackRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ use crate::webdav::safe_relative;
 use crate::CoreError;
 
 mod coordinator;
+pub mod feedback;
 pub mod manual_checks;
 mod merge;
 mod projection;
@@ -25,6 +26,12 @@ pub use coordinator::{
     get_sync_state, resolve_sync_conflict, sync_with_adapter, upgrade_sync_schema_v2,
 };
 pub use directory::DirectorySyncAdapter;
+pub use feedback::{
+    debug_feedback_webdav_href, merge_debug_feedback, sync_debug_feedback_with_adapter,
+    DebugFeedbackSnapshot, DebugFeedbackSyncAdapter, DebugFeedbackSyncOutcome,
+    DirectoryDebugFeedbackAdapter, WebDavDebugFeedbackAdapter, DEBUG_FEEDBACK_FILENAME,
+    DEBUG_FEEDBACK_SUBDIR,
+};
 pub use manual_checks::{
     manual_checks_webdav_href, merge_manual_checks, sync_manual_checks_with_adapter,
     DirectoryManualChecksAdapter, ManualChecksSnapshot, ManualChecksSyncAdapter,
