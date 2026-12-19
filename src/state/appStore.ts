@@ -667,22 +667,25 @@ export function createAppStore(): AppStoreValue {
       .find((source) => source.sourceId === sourceId);
   }
 
-  function scheduleProbe(preserveStatus = false) {
+  const SPA_PROBE_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
+  const READING_PAGE_IDS = new Set(["chapter", "reader", "cloud-reader", "reading"]);
+
+  function scheduleProbe(preserveStatus = false, delayMs = 500, retryAttempt = 0) {
     clearTimeout(probeTimer);
     if (pendingRestore || state.screen !== "external-reader" || !state.activeSession) return;
     const token = navigation.capture(state.activeSession.sourceId);
     probeTimer = setTimeout(() => {
-      if (current(token) && !pendingRestore) void observePage(preserveStatus);
-    }, 500);
+      if (current(token) && !pendingRestore) void observePage(preserveStatus, retryAttempt);
+    }, delayMs);
   }
 
-  function observePage(preserveStatus = false) {
+  function observePage(preserveStatus = false, retryAttempt = 0) {
     const session = state.activeSession;
     if (!session || pendingRestore || state.screen !== "external-reader") return;
     const token = navigation.capture(session.sourceId);
     const request = ++probeRequest;
     clearTimeout(probeTimer);
-    const promise = probePage(session, token, request, preserveStatus).finally(() => {
+    const promise = probePage(session, token, request, preserveStatus, retryAttempt).finally(() => {
       if (activeObservation?.promise === promise) activeObservation = undefined;
     });
     activeObservation = { token, promise };
@@ -694,6 +697,7 @@ export function createAppStore(): AppStoreValue {
     token: ReturnType<typeof navigation.capture>,
     request: number,
     preserveStatus: boolean,
+    retryAttempt = 0,
   ) {
     try {
       const probe = await ipc.probeExternalPage(session.providerId);
@@ -723,6 +727,14 @@ export function createAppStore(): AppStoreValue {
           position: session.directionPref && session.directionPref !== "auto"
             ? { ...position, direction: session.directionPref } : position,
         });
+      }
+      if (
+        !wrongBook
+        && retryAttempt < SPA_PROBE_RETRY_DELAYS_MS.length
+        && (observation.status === "positionUnavailable" || observation.status === "missingFields")
+        && READING_PAGE_IDS.has(observation.matchedPageId ?? "")
+      ) {
+        scheduleProbe(preserveStatus, SPA_PROBE_RETRY_DELAYS_MS[retryAttempt], retryAttempt + 1);
       }
       return wrongBook ? undefined : probe;
     } catch (error) {

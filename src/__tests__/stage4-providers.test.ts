@@ -5,6 +5,7 @@ import {
   createNavigationGuard, findSpreadAcceptance, importProfileDraft, kindleAsinFromUrl, observationMessage,
   persistablePosition, retainedPosition, spreadLabel, validateProfileDraft,
 } from "../stage4-helpers.ts";
+import { SOURCE_PRESETS } from "../presets.ts";
 import type { BootstrapState, ExportedSiteProfile, ProbeResult, ProviderObservationStatus, RestoreOutcome } from "../types.ts";
 
 const raw = JSON.stringify({
@@ -144,4 +145,18 @@ test("manual Kindle identity requires a complete ASIN in a designated URL token"
     "/?redirect=B012345678", "/manga/B012345678", "/dp/B012345678EXTRA"]) {
     assert.equal(kindleAsinFromUrl(new URL(path, "https://read.amazon.co.jp")), undefined);
   }
+});
+
+test("detail page metadata observation reports extracted title and author while keeping retained position note", () => {
+  const detailProbe: ProbeResult = {
+    ...observation("positionUnavailable", "detail"),
+    identityKey: "site:bilinovel:2600",
+    title: "藥師少女的獨語",
+    author: "日向夏",
+  };
+  const msg = observationMessage(detailProbe);
+  assert.match(msg, /已擷取書籍資料：《藥師少女的獨語》（日向夏）/);
+  assert.ok(msg.includes(retainedPosition));
+  assert.ok(SOURCE_PRESETS.some((p) => p.url === "https://tw.linovelib.com"));
+  assert.ok(!SOURCE_PRESETS.some((p) => p.url.includes("m.bilinovel.com")));
 });

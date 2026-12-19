@@ -407,17 +407,47 @@ pub async fn restore_external_position(
 
     if url_changed {
         let target = url::Url::parse(&target_url).map_err(|error| error.to_string())?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let previous = current_url.as_deref().and_then(|u| url::Url::parse(u).ok());
+        let same_page_url = |a: &url::Url, b: &url::Url| {
+            a.scheme() == b.scheme()
+                && a.host_str() == b.host_str()
+                && a.port_or_known_default() == b.port_or_known_default()
+                && a.path() == b.path()
+                && a.query() == b.query()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let started_at = tokio::time::Instant::now();
+        // Wait for the renderer document itself to commit the target URL; on Android,
+        // WebView.getUrl() can reflect the requested URL before the old JS context unloads.
+        let ready_probe = r#"(() => ({ href: String((window.location && window.location.href) || ""), readyState: String(document.readyState || "") }))()"#;
         while tokio::time::Instant::now() < deadline {
-            if external_webview::current_url(&app).await
-                .and_then(|url| url::Url::parse(&url).ok()).as_ref() == Some(&target)
+            if let Ok(raw) =
+                external_webview::eval_js_with_result(&app, ready_probe, Duration::from_secs(2)).await
             {
-                break;
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let href = val.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    let ready_state = val.get("readyState").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Ok(parsed) = url::Url::parse(href) {
+                        if same_page_url(&parsed, &target) && ready_state != "loading" {
+                            break;
+                        }
+                        let is_previous =
+                            previous.as_ref().is_some_and(|prev| same_page_url(&parsed, prev));
+                        let is_blank = parsed.scheme().eq_ignore_ascii_case("about");
+                        if !is_previous
+                            && !is_blank
+                            && ready_state == "complete"
+                            && started_at.elapsed() >= Duration::from_millis(1200)
+                        {
+                            break;
+                        }
+                    }
+                }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        // A committed URL can precede the DOM for the new chapter.
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // A committed URL can precede the DOM hydration for the new chapter.
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     let script = scripts::build_restore_js(&source.provider_id, &position);

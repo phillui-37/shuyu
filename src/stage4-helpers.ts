@@ -22,6 +22,15 @@ const labels: Record<ProviderObservationStatus, string> = {
 export const retainedPosition = "上次有效進度已保留";
 
 export function observationMessage(probe?: ProbeResult | null): string {
+  if (
+    probe?.status === "positionUnavailable"
+    && (probe.matchedPageId === "detail" || probe.matchedPageId === "catalog")
+    && probe.identityKey
+    && probe.title
+  ) {
+    const author = probe.author ? `（${probe.author}）` : "";
+    return `已擷取書籍資料：《${probe.title}》${author} · ${retainedPosition}`;
+  }
   const label = labels[probe?.status ?? "positionUnavailable"];
   const fields = probe?.missingFields.join("、");
   return [label, fields, persistablePosition(probe) ? "" : retainedPosition].filter(Boolean).join(" · ");

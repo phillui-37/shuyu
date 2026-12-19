@@ -306,6 +306,52 @@ impl ReaderStore {
         self.data_dir.as_deref()
     }
 
+    pub fn sync_bundled_profile(&self, raw_json: &str) -> Result<(), CoreError> {
+        let parsed = parse_site_profile(raw_json)?;
+        let hosts_json = serde_json::to_string(&parsed.hosts)?;
+        let now = now_utc_iso();
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT raw_json FROM site_profiles WHERE id = ?1",
+                [&parsed.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(existing_raw) = existing else {
+            self.conn.execute(
+                "INSERT INTO site_profiles (id, name, hosts_json, raw_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![parsed.id, parsed.name, hosts_json, raw_json, now],
+            )?;
+            return Ok(());
+        };
+        let user_edited_versions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM site_profile_versions WHERE profile_id = ?1",
+            [&parsed.id],
+            |row| row.get(0),
+        )?;
+        if user_edited_versions > 0 {
+            return Ok(());
+        }
+        let bundled_version = serde_json::from_str::<serde_json::Value>(raw_json)
+            .ok()
+            .and_then(|v| v.get("version").and_then(|n| n.as_u64()))
+            .unwrap_or(0);
+        let stored_version = serde_json::from_str::<serde_json::Value>(&existing_raw)
+            .ok()
+            .and_then(|v| v.get("version").and_then(|n| n.as_u64()))
+            .unwrap_or(0);
+        if bundled_version > stored_version {
+            self.conn.execute(
+                "UPDATE site_profiles SET name = ?2, hosts_json = ?3, raw_json = ?4, updated_at = ?5
+                 WHERE id = ?1",
+                params![parsed.id, parsed.name, hosts_json, raw_json, now],
+            )?;
+        }
+        Ok(())
+    }
+
     fn seed_profiles_from_dir(&self, dir: &Path) -> Result<(), CoreError> {
         if !dir.exists() {
             return Ok(());
@@ -323,16 +369,9 @@ impl ReaderStore {
             .collect();
         entries.sort();
 
-        let now = now_utc_iso();
         for path in entries {
             let raw_json = fs::read_to_string(&path)?;
-            let parsed = parse_site_profile(&raw_json)?;
-            let hosts_json = serde_json::to_string(&parsed.hosts)?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO site_profiles (id, name, hosts_json, raw_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![parsed.id, parsed.name, hosts_json, raw_json, now],
-            )?;
+            self.sync_bundled_profile(&raw_json)?;
         }
         Ok(())
     }

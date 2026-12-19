@@ -11,13 +11,16 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.provider.OpenableColumns
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -503,7 +506,11 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
         view.settings.javaScriptEnabled = true
         view.settings.domStorageEnabled = true
         view.settings.databaseEnabled = true
-        view.settings.userAgentString = view.settings.userAgentString.replace("; wv", "")
+        view.settings.javaScriptCanOpenWindowsAutomatically = true
+        view.settings.setSupportMultipleWindows(true)
+        view.settings.userAgentString = view.settings.userAgentString
+            .replace("; wv", "")
+            .replace(Regex("""\bVersion/\d+(?:\.\d+)*\s*"""), "")
         view.addJavascriptInterface(ShuyuJsBridge(), "__ShuyuAndroidBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
@@ -514,8 +521,66 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
                 if (webView === view) rejectPendingEvals("External WebView detached")
             }
         })
-        view.webChromeClient = WebChromeClient()
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?,
+            ): Boolean {
+                val hostView = view ?: return false
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val popup = WebView(activity)
+                var handled = false
+                fun finishPopup(target: String?) {
+                    if (handled) return
+                    handled = true
+                    val url = target?.trim()
+                    if (!url.isNullOrEmpty() && (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))) {
+                        hostView.post {
+                            if (webView === hostView) hostView.loadUrl(url)
+                        }
+                    }
+                    popup.post {
+                        popup.stopLoading()
+                        popup.destroy()
+                    }
+                }
+                handler.postDelayed({ finishPopup(null) }, 5_000L)
+                popup.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        finishPopup(request?.url?.toString())
+                        return true
+                    }
+
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                        finishPopup(url)
+                    }
+                }
+                transport.webView = popup
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val isHttps = request.origin?.scheme.equals("https", ignoreCase = true)
+                val protectedMedia = request.resources
+                    .filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
+                    .toTypedArray()
+                if (isHttps && protectedMedia.isNotEmpty()) {
+                    request.grant(protectedMedia)
+                } else {
+                    request.deny()
+                }
+            }
+        }
         view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val scheme = request?.url?.scheme?.lowercase(Locale.ROOT) ?: return false
+                return scheme !in setOf("http", "https", "about", "blob", "data")
+            }
+
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 if (webView !== view) return
                 rejectPendingEvals("External WebView navigated")
