@@ -495,3 +495,204 @@ global.window = {{
 }})().catch(error => {{ console.error(error); process.exitCode = 1; }});
 "#));
 }
+
+#[test]
+fn bilinovel_extracts_book_metadata_on_chapter_volume_paginated_and_desktop_pages() {
+    let tw_chapter_html = r#"<html><head><title>藥師少女的獨語 1 一話 貓貓_嗶哩輕小說</title></head><body>
+      <script>var ReadParams={articleid:'2600',articlename:'藥師少女的獨語',author:'日向夏',chapterid:'100948',chaptername:'第一卷 一話 貓貓'}</script>
+      <div class="atitle"><h1 id="atitle">一話 貓貓</h1><h3>藥師少女的獨語 1</h3></div>
+      <div id="acontent"><p>（好想吃路邊攤的串燒喔。）</p></div>
+    </body></html>"#;
+    let probe = evaluate_html(BILINOVEL, "https://tw.linovelib.com/novel/2600/100948.html", tw_chapter_html).unwrap();
+    assert_eq!(probe.status, Status::Ready);
+    assert_eq!(probe.identity_key.as_deref(), Some("site:bilinovel:2600"));
+    assert_eq!(probe.title.as_deref(), Some("藥師少女的獨語"));
+    assert_eq!(probe.author.as_deref(), Some("日向夏"));
+    assert_eq!(probe.position.chapter_id.as_deref(), Some("100948"));
+    assert_eq!(probe.position.chapter_title.as_deref(), Some("一話 貓貓"));
+
+    let paginated = evaluate_html(BILINOVEL, "https://www.bilinovel.net/novel/2600/100948_2.html", tw_chapter_html).unwrap();
+    assert_eq!(paginated.status, Status::Ready);
+    assert_eq!(paginated.position.chapter_id.as_deref(), Some("100948_2"));
+    assert_eq!(paginated.title.as_deref(), Some("藥師少女的獨語"));
+
+    let vol_html = r#"<h1 class="book-title">藥師少女的獨語 1</h1><span class="authorname"><a href="/a">日向夏</a></span>"#;
+    let vol = evaluate_html(BILINOVEL, "https://tw.linovelib.com/novel/2600/vol_100947.html", vol_html).unwrap();
+    assert_eq!(vol.matched_page_id.as_deref(), Some("detail"));
+    assert_eq!(vol.identity_key.as_deref(), Some("site:bilinovel:2600"));
+    assert_eq!(vol.title.as_deref(), Some("藥師少女的獨語 1"));
+    assert_eq!(vol.author.as_deref(), Some("日向夏"));
+
+    let desktop_detail = r#"<h1 class="book-name">药师少女的独语</h1><div class="au-name"><a href="/a">日向夏</a></div>"#;
+    let d_detail = evaluate_html(BILINOVEL, "https://www.linovelib.com/novel/2600.html", desktop_detail).unwrap();
+    assert_eq!(d_detail.matched_page_id.as_deref(), Some("detail"));
+    assert_eq!(d_detail.title.as_deref(), Some("药师少女的独语"));
+    assert_eq!(d_detail.author.as_deref(), Some("日向夏"));
+
+    let desktop_chapter = r#"<script>var ReadParams={articleid:'2600',articlename:'药师少女的独语',author:'日向夏',chapterid:'100948'}</script>
+      <div id="mlfy_main_text"><h1>一话 猫猫</h1><div id="TextContent"><p>（好想吃路边摊的串烧喔。）</p></div></div>"#;
+    let d_ch = evaluate_html(BILINOVEL, "https://www.linovelib.com/novel/2600/100948.html", desktop_chapter).unwrap();
+    assert_eq!(d_ch.status, Status::Ready);
+    assert_eq!(d_ch.title.as_deref(), Some("药师少女的独语"));
+    assert_eq!(d_ch.author.as_deref(), Some("日向夏"));
+    assert_eq!(d_ch.position.chapter_title.as_deref(), Some("一话 猫猫"));
+    assert_eq!(d_ch.position.first_line_snippet.as_deref(), Some("（好想吃路边摊的串烧喔。）"));
+}
+
+#[test]
+fn bilinovel_probe_ignores_zero_size_decoy_paragraphs_and_reads_readparams() {
+    let generated = build_probe_js(Some(BILINOVEL), "bilinovel");
+    run_generated_js(&format!(r#"
+const assert = require('node:assert/strict');
+const mkPara = (text, visible, top) => ({{
+  textContent: text,
+  closest: () => null,
+  getBoundingClientRect: () => visible
+    ? {{ top, bottom: top + 24, left: 10, right: 700, width: 690, height: 24 }}
+    : {{ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }},
+}});
+const paragraphs = [
+  mkPara('Decoy zero', false, 0),
+  mkPara('Real first line', true, 10),
+  mkPara('Decoy middle', false, 0),
+  mkPara('Real second line', true, 40),
+];
+const container = {{
+  textContent: paragraphs.map(p => p.textContent).join('\n'),
+  querySelectorAll: sel => sel === 'p' ? paragraphs : [],
+}};
+const titleEl = {{ textContent: '一話 貓貓' }};
+global.NodeFilter = {{ SHOW_TEXT: 4 }};
+global.location = new URL('https://tw.linovelib.com/novel/2600/100948_2.html');
+global.window = {{
+  location, innerWidth: 800, innerHeight: 600,
+  ReadParams: {{ articleid: '2600', articlename: '藥師少女的獨語', author: '日向夏', chapterid: '100948' }},
+  getComputedStyle: () => ({{ display: 'block', visibility: 'visible', opacity: '1', writingMode: 'horizontal-tb', columnCount: '1' }}),
+}};
+global.document = {{
+  title: '藥師少女的獨語 1 一話 貓貓_嗶哩輕小說',
+  documentElement: {{}},
+  querySelector: sel => sel === '#acontent' ? container : null,
+  querySelectorAll: sel => sel.includes('#atitle') ? [titleEl] : [],
+  createTreeWalker: p => {{
+    let node = {{ data: p.textContent, parentElement: p }};
+    return {{ nextNode: () => {{ const n = node; node = null; return n; }} }};
+  }},
+  createRange: () => {{
+    let node;
+    return {{
+      selectNodeContents: t => {{ node = t; }},
+      getClientRects: () => [node.parentElement.getBoundingClientRect()],
+      setStart: t => {{ node = t; }},
+      setEnd: () => {{}},
+      getBoundingClientRect: () => node.parentElement.getBoundingClientRect(),
+    }};
+  }},
+}};
+const actual = {generated};
+assert.equal(actual.status, 'ready');
+assert.equal(actual.title, '藥師少女的獨語');
+assert.equal(actual.author, '日向夏');
+assert.equal(actual.position.chapterId, '100948_2');
+assert.equal(actual.position.chapterTitle, '一話 貓貓');
+assert.equal(actual.position.paragraphIndex, 0);
+assert.equal(actual.position.firstLineSnippet, 'Real first line');
+"#));
+}
+
+#[test]
+fn kindle_ionic_reader_extracts_title_spread_rtl_and_restores_via_reader_menu() {
+    let ionic_html = r#"<html><head><title>Kindle</title></head><body>
+      <ion-header id="reader-header"><ion-title class="top-chrome__book-title">フェイスレス・ドロップアウト 3</ion-title></ion-header>
+      <div id="kr-renderer"><div class="kg-full-page-img"><img src="blob:page1"></div></div>
+      <ion-range id="kr-scrubber-bar" class="scrubber-bar rtl"></ion-range>
+      <ion-footer class="reader-footer"><ion-title class="footer-label">Location 42 of 3547 ● 1%</ion-title></ion-footer>
+    </body></html>"#;
+    let probe = evaluate_html(KINDLE, CLOUD, ionic_html).unwrap();
+    assert_eq!(probe.status, Status::Ready);
+    assert_eq!(probe.title.as_deref(), Some("フェイスレス・ドロップアウト 3"));
+    assert_eq!(probe.position.spread_mode, SpreadMode::Single);
+    assert_eq!(probe.position.kindle_location.as_deref(), Some("42"));
+    assert_eq!(probe.location_total, Some(3547));
+
+    let generated = build_probe_js(Some(KINDLE), "kindle-jp");
+    let mut target_pos = probe.position.clone();
+    target_pos.kindle_location = Some("250".into());
+    let restore = build_restore_js("kindle-jp", &target_pos);
+    run_generated_js(&format!(r#"
+const assert = require('node:assert/strict');
+let currentLoc = 'Location 42 of 3547 ● 1%';
+let menuOpened = false;
+let modalOpened = false;
+const textNode = text => ({{ nodeType: 3, nodeValue: text }});
+const footer = {{
+  closest: () => null, querySelector: () => null, getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 400, height: 30, top: 550, bottom: 580, left: 0, right: 400 }}),
+  get childNodes() {{ return [textNode(currentLoc)]; }},
+}};
+const titleEl = {{ textContent: 'フェイスレス・ドロップアウト 3' }};
+const pageImg = {{ getBoundingClientRect: () => ({{ width: 400, height: 500, top: 40, bottom: 540, left: 100, right: 500 }}) }};
+const inputEl = {{ value: '', dispatchEvent: () => {{}} }};
+const readerMenu = {{ click: () => {{ menuOpened = true; }} }};
+const gotoItem = {{ textContent: 'Go to Location', click: () => {{ modalOpened = true; }} }};
+const submitBtn = {{ click: () => {{ if (inputEl.value === '250') currentLoc = 'Location 250 of 3547 ● 7%'; }} }};
+global.Event = class Event {{ constructor(t) {{ this.type = t; }} }};
+global.KeyboardEvent = class KeyboardEvent {{ constructor(t) {{ this.type = t; }} }};
+global.location = new URL('{CLOUD}');
+global.window = {{
+  location, innerWidth: 800, innerHeight: 600,
+  HTMLInputElement: {{ prototype: {{}} }},
+  getComputedStyle: () => ({{ display: 'block', visibility: 'visible', opacity: '1', writingMode: 'horizontal-tb' }}),
+}};
+global.document = {{
+  title: 'Kindle',
+  documentElement: {{}},
+  body: {{}},
+  querySelector: sel => {{
+    if (sel.includes('.top-chrome__book-title')) return titleEl;
+    if (sel.includes('#kr-scrubber-bar.rtl')) return {{}};
+    if (sel.includes('ion-modal input') && modalOpened) return inputEl;
+    if (sel.includes("Reader menu")) return readerMenu;
+    if (sel.includes('go-to-modal-button-primary') && modalOpened) return submitBtn;
+    return null;
+  }},
+  querySelectorAll: sel => {{
+    if (sel.includes('#kindleReader_footer_message')) return [footer];
+    if (sel.includes('.kg-full-page-img')) return [pageImg];
+    if (sel.includes('ion-item') && menuOpened) return [gotoItem];
+    return [];
+  }},
+}};
+(async () => {{
+  const observed = {generated};
+  assert.equal(observed.title, 'フェイスレス・ドロップアウト 3');
+  assert.equal(observed.position.spreadMode, 'single');
+  assert.equal(observed.position.direction, 'vertical-rl');
+  assert.equal(observed.position.kindleLocation, '42');
+  const outcome = await ({restore});
+  assert.equal(outcome.restored, true);
+  assert.equal(outcome.method, 'kindle-goto');
+  assert.equal(outcome.kindleLocation, '250');
+}})().catch(err => {{ console.error(err); process.exitCode = 1; }});
+"#));
+}
+
+#[test]
+fn sync_bundled_profile_upgrades_unedited_profile_and_preserves_user_edits() {
+    let tmp = tempdir().unwrap();
+    let store = ReaderStore::open(&tmp.path().join("reader.db"), None).unwrap();
+    let v3 = BILINOVEL.replace("\"version\": 4", "\"version\": 3").replace("h1.book-name", "h1.old-only");
+    store.sync_bundled_profile(&v3).unwrap();
+    assert!(store.get_profile("bilinovel").unwrap().unwrap().raw_json.contains("h1.old-only"));
+
+    // Unedited stored profile upgrades automatically to bundled v4.
+    store.sync_bundled_profile(BILINOVEL).unwrap();
+    assert!(store.get_profile("bilinovel").unwrap().unwrap().raw_json.contains("h1.book-name"));
+
+    // Once user customizes via save_site_profile (creates version history), bundled sync must not overwrite it.
+    let custom = BILINOVEL.replace("\"version\": 4", "\"version\": 3").replace("Bilinovel", "My Custom Bili");
+    store.save_site_profile(&custom).unwrap();
+    let v5 = BILINOVEL.replace("\"version\": 4", "\"version\": 5");
+    store.sync_bundled_profile(&v5).unwrap();
+    assert!(store.get_profile("bilinovel").unwrap().unwrap().raw_json.contains("My Custom Bili"));
+}

@@ -530,10 +530,10 @@ pub fn evaluate_html(
         }
     });
 
-    let extracted_title = extracted_fields
+    let mut extracted_title = extracted_fields
         .get("title")
         .and_then(ExtractedValue::as_joined_non_empty);
-    let author = extracted_fields
+    let mut author = extracted_fields
         .get("author")
         .and_then(ExtractedValue::as_joined_non_empty);
 
@@ -562,6 +562,20 @@ pub fn evaluate_html(
                     .and_then(|(_, ctitle)| ctitle.clone())
             })
     };
+
+    if profile.id == "bilinovel" && page.id == "chapter" {
+        let (rp_title, rp_author) = extract_bilinovel_read_params(html);
+        if let Some(book_title) = rp_title
+            .or_else(|| select_first_text(&document, ".book-title, .book-name"))
+            .or_else(|| select_first_text(&document, ".atitle h3"))
+        {
+            extracted_title = Some(book_title);
+        }
+        if author.is_none() {
+            author = rp_author
+                .or_else(|| select_first_text(&document, "span.authorname, .au-name a, [rel='author']"));
+        }
+    }
 
     let reading_page = matches!(page.id.as_str(), "chapter" | "reading" | "reader" | "cloud-reader");
     let (paragraph_index, char_offset, first_line_snippet) = if reading_page
@@ -670,11 +684,14 @@ fn evaluate_kindle_cloud_reader(
 
     let title = select_first_text(
         document,
-        "#kindleReader_bookTitle, [data-testid='book-title'], .kr-book-title, .book-title, header h1",
+        ".top-chrome__book-title, .fixed-book-title, #kindleReader_bookTitle, [data-testid='book-title'], .kr-book-title, .book-title, header h1",
     )
     .or_else(|| {
         let t = page_title.trim();
-        if !t.is_empty() && !t.eq_ignore_ascii_case("Kindle Cloud Reader") {
+        if !t.is_empty()
+            && !t.eq_ignore_ascii_case("Kindle")
+            && !t.eq_ignore_ascii_case("Kindle Cloud Reader")
+        {
             Some(
                 t.trim_end_matches("- Kindle Cloud Reader")
                     .trim_end_matches("| Kindle Cloud Reader")
@@ -810,7 +827,7 @@ fn detect_kindle_spread_from_html(document: &Html) -> SpreadMode {
         }
     }
 
-    if let Ok(sel) = Selector::parse(".kr-column, .kindleReader_page, .page-column") {
+    if let Ok(sel) = Selector::parse(".kr-column, .kindleReader_page, .page-column, #kr-renderer .kg-full-page-img") {
         let count = document.select(&sel).count();
         if count >= 2 {
             return SpreadMode::Paired;
@@ -839,9 +856,29 @@ fn detect_static_direction(document: &Html) -> ReadingDirection {
     ReadingDirection::VerticalRl
 }
 
+fn extract_bilinovel_read_params(html: &str) -> (Option<String>, Option<String>) {
+    let Some(block_re) = Regex::new(r"var\s+ReadParams\s*=\s*\{([^}]+)\}").ok() else {
+        return (None, None);
+    };
+    let Some(caps) = block_re.captures(html) else {
+        return (None, None);
+    };
+    let body = &caps[1];
+    let pick = |key: &str| {
+        let pat = format!(r#"{key}\s*:\s*['"]([^'"]+)['"]"#);
+        Regex::new(&pat)
+            .ok()
+            .and_then(|re| re.captures(body))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    (pick("articlename"), pick("author"))
+}
+
 fn extract_static_first_paragraph_snippet(document: &Html, provider_id: &str) -> (Option<u32>, Option<u32>, Option<String>) {
     let selector = if provider_id == "bilinovel" {
-        "#acontent p, .chapter-content p, #nr1 p"
+        "#acontent p, #TextContent p, .chapter-content p, #nr1 p"
     } else {
         "article p, main p"
     };

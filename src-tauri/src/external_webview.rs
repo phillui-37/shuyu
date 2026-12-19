@@ -10,7 +10,7 @@ mod desktop {
         time::Duration,
     };
     use tauri::{
-        webview::{PageLoadEvent, Webview, WebviewBuilder},
+        webview::{NewWindowResponse, PageLoadEvent, Webview, WebviewBuilder},
         AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, Wry,
     };
     use tokio::sync::oneshot;
@@ -167,11 +167,26 @@ mod desktop {
         } else {
             let pending = state.pending.clone();
             let app_for_title = app.clone();
+            let app_for_new_window = app.clone();
             let webview_builder = WebviewBuilder::new(
                 "external-reader",
                 WebviewUrl::External(parsed_url),
             )
             .data_directory(state.profile_dir.clone())
+            .on_new_window(move |url, _features| {
+                if matches!(url.scheme(), "http" | "https") {
+                    let handle = app_for_new_window.clone();
+                    let nav_url = url.clone();
+                    let _ = handle.clone().run_on_main_thread(move || {
+                        if let Ok(guard) = handle.state::<ExternalWebviewState>().webview.lock() {
+                            if let Some(wv) = guard.as_ref() {
+                                let _ = wv.navigate(nav_url);
+                            }
+                        }
+                    });
+                }
+                NewWindowResponse::Deny
+            })
             .on_page_load({
                 let app_handle = app.clone();
                 move |_webview, payload| {

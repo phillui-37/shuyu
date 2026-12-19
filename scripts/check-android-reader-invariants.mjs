@@ -278,6 +278,17 @@ export function checkAndroidReaderInvariants(files) {
     errors.push("ExternalWebViewPlugin.kt: must expose native getBatteryStatus command for Android battery HUD metric.");
   }
 
+  // 9. Android external WebView compatibility (clean UA, popup redirect for Kindle, protected media)
+  if (!files.pluginKt.includes("Version/") || !files.pluginKt.includes('"; wv"')) {
+    errors.push("ExternalWebViewPlugin.kt: must strip both '; wv' and 'Version/...' WebView tokens from userAgentString so sites like Bilinovel do not block Android WebView.");
+  }
+  if (!files.pluginKt.includes("setSupportMultipleWindows(true)") || !files.pluginKt.includes("override fun onCreateWindow")) {
+    errors.push("ExternalWebViewPlugin.kt: must enable setSupportMultipleWindows(true) and handle onCreateWindow() so window.open/_blank links (e.g., Kindle library -> reader) load in-place.");
+  }
+  if (!files.pluginKt.includes("RESOURCE_PROTECTED_MEDIA_ID")) {
+    errors.push("ExternalWebViewPlugin.kt: must handle PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID on HTTPS origins in onPermissionRequest().");
+  }
+
   return errors;
 }
 

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": 3,
+  "version": 4,
   "id": "bilinovel",
   "name": "Bilinovel",
   "enabled": true,
@@ -21,7 +21,7 @@
   "pages": [
     {
       "id": "detail",
-      "pattern": "/novel/(?<workId>\\d+)\\.html",
+      "pattern": "/novel/(?<workId>\\d+)(?:/vol_\\d+)?\\.html",
       "support": "verified",
       "fields": {
         "productId": {
@@ -31,7 +31,7 @@
         },
         "title": {
           "method": "css",
-          "selector": "h1.book-title",
+          "selector": "h1.book-title, h1.book-name",
           "transforms": [
             {
               "transform": "trim"
@@ -41,7 +41,7 @@
         },
         "author": {
           "method": "css",
-          "selector": "span.authorname",
+          "selector": "span.authorname, .au-name a, .book-author .au-name",
           "transforms": [
             {
               "transform": "trim"
@@ -90,7 +90,7 @@
       "fields": {
         "title": {
           "method": "css",
-          "selector": "h1.book-title",
+          "selector": "h1.book-title, h1.book-name",
           "transforms": [
             {
               "transform": "trim"
@@ -169,7 +169,7 @@
     },
     {
       "id": "chapter",
-      "pattern": "/novel/(?<workId>\\d+)/(?<chapterId>\\d+)\\.html",
+      "pattern": "/novel/(?<workId>\\d+)/(?<chapterId>\\d+(?:_\\d+)?)\\.html",
       "support": "verified",
       "fields": {
         "workId": {
@@ -179,12 +179,12 @@
         },
         "chapterId": {
           "method": "url",
-          "pattern": "/(?<id>\\d+)\\.html",
+          "pattern": "/(?<id>\\d+(?:_\\d+)?)\\.html",
           "capture": "id"
         },
         "title": {
           "method": "css",
-          "selector": "#atitle",
+          "selector": "#atitle, #mlfy_main_text h1, .atitle h1",
           "required": true,
           "transforms": [
             {
@@ -204,7 +204,7 @@
       "steps": [
         {
           "op": "wait",
-          "selector": "#acontent p, #acontent img",
+          "selector": "#acontent p, #acontent img, #TextContent p, #TextContent img",
           "timeoutMs": 10000
         }
       ],

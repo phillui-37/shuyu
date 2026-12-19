@@ -40,18 +40,18 @@ export const SOURCE_PRESETS: readonly SourcePreset[] = [
     note: "搜尋日文輕小說商品頁，驗證 ASIN、書名與作者擷取規則",
   },
   {
+    id: "bilinovel-tw",
+    label: "Bilinovel · 繁體站 (tw.linovelib)",
+    providerId: "bilinovel",
+    url: "https://tw.linovelib.com",
+    note: "繁體中文站點，驗證登入狀態、作品詳情、目錄與章節正文首行 anchor 定位",
+  },
+  {
     id: "bilinovel-desktop",
-    label: "Bilinovel · 桌面站",
+    label: "Bilinovel · 簡體／通用站",
     providerId: "bilinovel",
     url: "https://www.bilinovel.net",
     note: "驗證作品詳情、目錄與章節正文首行 anchor 定位",
-  },
-  {
-    id: "bilinovel-mobile",
-    label: "Bilinovel · 行動站",
-    providerId: "bilinovel",
-    url: "https://m.bilinovel.com",
-    note: "驗證行動版網址結構、登入狀態與單頁捲動續讀",
   },
 ];
 

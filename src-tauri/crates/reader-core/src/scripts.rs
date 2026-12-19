@@ -84,14 +84,26 @@ fn kindle_progress_js() -> String {
 
 const FIRST_LINE_JS: &str = r##"
   const normalizeSnippet = (text) => String(text || "").replace(/\s+/g, " ").trim();
-  const bodySelectors = PROVIDER_ID === "bilinovel" ? ["#acontent", ".chapter-content", "#nr1"] : ["article", "main"];
+  const bodySelectors = PROVIDER_ID === "bilinovel" ? ["#acontent", "#TextContent", ".chapter-content", "#nr1"] : ["article", "main"];
+  function isHiddenParagraph(el) {
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const cs = window.getComputedStyle(el);
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) return true;
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect && rect.width === 0 && rect.height === 0) return true;
+    }
+    return false;
+  }
   function collectBodyParagraphs(container) {
     const ps = Array.from(container.querySelectorAll("p")).filter((el) => {
       if (el.closest("header, footer, nav, #atitle, .chapter-title, h1, h2, h3")) return false;
+      if (isHiddenParagraph(el)) return false;
       return Boolean((el.textContent || "").trim());
     });
     if (ps.length > 0) return ps;
-    const blocks = Array.from(container.querySelectorAll("div.p, .content-line")).filter((el) => Boolean((el.textContent || "").trim()));
+    const blocks = Array.from(container.querySelectorAll("div.p, .content-line")).filter((el) => !isHiddenParagraph(el) && Boolean((el.textContent || "").trim()));
     if (blocks.length > 0) return blocks;
     return (container.textContent || "").trim() ? [container] : [];
   }
@@ -381,15 +393,25 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
         else if (rule.required) missingFields.push(k);
       }}
 
-      workIdFromSite = vars.productId || vars.workId || null;
+      const readParams = PROVIDER_ID === "bilinovel" && typeof window !== "undefined"
+        && window.ReadParams && typeof window.ReadParams === "object" ? window.ReadParams : null;
+      const readParamText = (key) => {{
+        const val = readParams && readParams[key];
+        return typeof val === "string" && val.trim() ? val.trim() : null;
+      }};
+      workIdFromSite = vars.productId || vars.workId || readParamText("articleid") || null;
       extractedTitle = vars.title || null;
       extractedAuthor = vars.author || (PROVIDER_ID === "bilinovel" && matchedPageId === "chapter"
-        ? document.querySelector("span.authorname, [rel=author]")?.textContent?.trim() : null);
-      chapterId = vars.chapterId || null;
+        ? (readParamText("author") || document.querySelector("span.authorname, .au-name a, [rel=author]")?.textContent?.trim() || null) : null);
+      chapterId = vars.chapterId || readParamText("chapterid") || null;
       if (matchedPageId === "chapter") {{
-        chapterTitle = vars.chapterTitle || vars.title || null;
-        if (extractedTitle && PROVIDER_ID === "bilinovel") {{
-          extractedTitle = document.querySelector(".book-title")?.textContent?.trim() || extractedTitle;
+        chapterTitle = vars.chapterTitle || vars.title || readParamText("chaptername") || null;
+        if (PROVIDER_ID === "bilinovel") {{
+          const bookTitleFromPage = readParamText("articlename")
+            || document.querySelector(".book-title, .book-name")?.textContent?.trim()
+            || document.querySelector(".atitle h3")?.textContent?.trim()
+            || null;
+          if (bookTitleFromPage) extractedTitle = bookTitleFromPage;
         }}
       }} else {{
         chapterTitle = vars.chapterTitle || null;
@@ -422,10 +444,10 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
 
     if (isKindleReaderHost) {{
       matchedPageId = matchedPageId || "reader";
-      const titleEl = document.querySelector("#kindleReader_bookTitle, [data-testid=book-title], .kr-book-title, .book-title, header h1");
+      const titleEl = document.querySelector(".top-chrome__book-title, .fixed-book-title, #kindleReader_bookTitle, [data-testid=book-title], .kr-book-title, .book-title, header h1");
       if (titleEl && titleEl.textContent && titleEl.textContent.trim()) {{
         extractedTitle = titleEl.textContent.trim();
-      }} else if (!extractedTitle && pageTitle && !/^kindle cloud reader$/i.test(pageTitle)) {{
+      }} else if (!extractedTitle && pageTitle && !/^kindle(?:\s+cloud\s+reader)?$/i.test(pageTitle)) {{
         extractedTitle = pageTitle.replace(/[-|]\s*Kindle Cloud Reader$/i, "").trim() || null;
       }}
       const authorEl = document.querySelector("#kindleReader_bookAuthor, [data-testid='book-author'], .kr-book-author, .book-author");
@@ -445,7 +467,7 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
       }} else if (["single", "one-page", "1"].includes(spreadAttr)) {{
         spreadMode = "single";
       }} else {{
-        const cols = Array.from(document.querySelectorAll(".kr-column, .kindleReader_page, .page-column, [id*='column_'], iframe, canvas"))
+        const cols = Array.from(document.querySelectorAll(".kr-column, .kindleReader_page, .page-column, [id*='column_'], #kr-renderer .kg-full-page-img, #kr-renderer img, iframe, canvas"))
           .map((el) => el.getBoundingClientRect())
           .filter((r) => r.width > 120 && r.height > 160 && r.bottom > 0 && r.right > 0 && r.left < window.innerWidth);
         let pairedFound = false;
@@ -494,15 +516,20 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     const anchor = captureFirstLine(bodyContainer, isVerticalRl);
     if (anchor) ({{ paragraphIndex, charOffset, firstLineSnippet }} = anchor);
   }} else if (isKindleReaderHost) {{
-    const contentSelector = "#kindleReader_content, .kindleReader_page, [data-testid='book-content']";
-    let readerEl = document.querySelector(contentSelector);
-    if (!readerEl) {{
-      const readerFrame = document.querySelector("iframe#KindleReaderIFrame")?.contentDocument;
-      readerEl = readerFrame?.querySelector(contentSelector) || readerFrame?.body || document.body;
-    }}
-    if (readerEl) {{
-      const wm = String(window.getComputedStyle(readerEl).writingMode || "").toLowerCase();
-      if (wm.includes("horizontal-tb")) direction = "horizontal-tb";
+    const isRtlKindle = Boolean(
+      document.querySelector("#kr-scrubber-bar.rtl, [dir='rtl'], #kr-chevron-left[aria-label*='Next' i]")
+    );
+    if (!isRtlKindle) {{
+      const contentSelector = "#kindleReader_content, .kindleReader_page, [data-testid='book-content']";
+      let readerEl = document.querySelector(contentSelector);
+      if (!readerEl) {{
+        const readerFrame = document.querySelector("iframe#KindleReaderIFrame")?.contentDocument;
+        readerEl = readerFrame?.querySelector(contentSelector) || readerFrame?.body || document.body;
+      }}
+      if (readerEl) {{
+        const wm = String(window.getComputedStyle(readerEl).writingMode || "").toLowerCase();
+        if (wm.includes("horizontal-tb")) direction = "horizontal-tb";
+      }}
     }}
   }}
 
@@ -605,10 +632,11 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
       detail: "The reader is already at the saved Kindle Location."
     }};
     let openedMenu = false;
+    const findGotoInput = () => document.querySelector(
+      "input[name*='location' i], input[placeholder*='Location' i], input[placeholder*='位置' i], input[aria-label*='Location' i], input[aria-label*='位置' i], #kindleReader_dialog_gotoField, ion-modal input[type='number']"
+    );
     while (locNumber && samePage() && Date.now() < deadline) {{
-      let input = document.querySelector(
-        "input[name*='location' i], input[placeholder*='Location' i], input[placeholder*='位置' i], input[aria-label*='Location' i], input[aria-label*='位置' i], #kindleReader_dialog_gotoField"
-      );
+      let input = findGotoInput();
 
       if (!input && !openedMenu) {{
         const trigger = document.querySelector(
@@ -618,9 +646,21 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
           openedMenu = true;
           trigger.click();
           await sleep(150);
-          input = document.querySelector(
-            "input[name*='location' i], input[placeholder*='Location' i], input[placeholder*='位置' i], input[aria-label*='Location' i], input[aria-label*='位置' i], #kindleReader_dialog_gotoField"
-          );
+          input = findGotoInput();
+        }} else {{
+          const readerMenu = document.querySelector("[aria-label='Reader menu'], [aria-label*='メニュー']");
+          if (readerMenu && typeof readerMenu.click === "function") {{
+            openedMenu = true;
+            readerMenu.click();
+            await sleep(250);
+            const gotoItem = Array.from(document.querySelectorAll("ion-item, [role='menuitem'], button"))
+              .find((el) => /Go to Location|位置へ移動|位置に移動/i.test(el.textContent || ""));
+            if (gotoItem && typeof gotoItem.click === "function") {{
+              gotoItem.click();
+              await sleep(250);
+              input = findGotoInput();
+            }}
+          }}
         }}
       }}
 
@@ -635,7 +675,7 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
         input.dispatchEvent(new Event("change", {{ bubbles: true }}));
         input.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, bubbles: true }}));
         const submitBtn = document.querySelector(
-          "#kindleReader_dialog_gotoSubmit, [data-testid*='goto-submit' i]"
+          "#kindleReader_dialog_gotoSubmit, [data-testid*='goto-submit' i], ion-button.go-to-modal-button-primary"
         );
         if (submitBtn && typeof submitBtn.click === "function") {{
           submitBtn.click();
@@ -665,6 +705,8 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
   function findReadyContainer() {{
     const explicit = document.querySelector("#acontent p, #acontent img");
     if (explicit) return document.querySelector("#acontent");
+    const desktopExplicit = document.querySelector("#TextContent p, #TextContent img");
+    if (desktopExplicit) return document.querySelector("#TextContent");
     for (const sel of bodySelectors) {{
       const el = document.querySelector(sel);
       if (el && (el.querySelector("p, img") || (el.textContent || "").trim().length > 0)) {{

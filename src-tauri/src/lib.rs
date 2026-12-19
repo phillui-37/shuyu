@@ -183,17 +183,11 @@ pub fn run() {
             let db_path = data_dir.join("reader.db");
             let store = ReaderStore::open(&db_path, seed_dir.as_deref())
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            if store
-                .list_profiles()
-                .map(|list| list.is_empty())
-                .unwrap_or(false)
-            {
-                for raw in [
-                    include_str!("../../site-profiles/bilinovel.json"),
-                    include_str!("../../site-profiles/kindle-jp.json"),
-                ] {
-                    let _ = store.save_site_profile(raw);
-                }
+            for raw in [
+                include_str!("../../site-profiles/bilinovel.json"),
+                include_str!("../../site-profiles/kindle-jp.json"),
+            ] {
+                let _ = store.sync_bundled_profile(raw);
             }
 
             app.manage(BackendAdapter::new(store, data_dir.clone(), db_path, book_cache, portable));
